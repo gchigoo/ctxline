@@ -1,0 +1,214 @@
+#[cfg(not(windows))]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+use crate::status::StatusError;
+use std::io::{IsTerminal, Read};
+
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FramerState {
+    /// At start of stream, optionally skipping a UTF-8 BOM and leading ASCII whitespace.
+    Start { bom_pos: usize },
+    /// Inside a top-level `{...}` or `[...]` JSON value.
+    Composite {
+        opener: u8,
+        closer: u8,
+        depth: usize,
+        in_string: bool,
+        escaped: bool,
+    },
+    /// Top-level JSON value (or non-composite prefix) is complete.
+    Done,
+}
+
+/// Incremental $O(N)$ scanner that detects when a complete top-level JSON
+/// object or array has arrived on a stream without waiting for EOF.
+#[derive(Debug, Clone)]
+pub struct JsonFramer {
+    state: FramerState,
+}
+
+impl Default for JsonFramer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JsonFramer {
+    pub fn new() -> Self {
+        Self {
+            state: FramerState::Start { bom_pos: 0 },
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        matches!(self.state, FramerState::Done)
+    }
+
+    /// Feeds newly read bytes into the state machine and returns `true` once
+    /// a complete top-level JSON value has been seen.
+    pub fn feed(&mut self, chunk: &[u8]) -> bool {
+        for &byte in chunk {
+            match &mut self.state {
+                FramerState::Done => return true,
+                FramerState::Start { bom_pos } => {
+                    if *bom_pos < UTF8_BOM.len() && byte == UTF8_BOM[*bom_pos] {
+                        *bom_pos += 1;
+                        continue;
+                    }
+                    if *bom_pos > 0 && *bom_pos < UTF8_BOM.len() {
+                        // Partial invalid BOM prefix; let JSON parser fail immediately.
+                        self.state = FramerState::Done;
+                        return true;
+                    }
+                    // Once we pass any BOM check, stop matching BOM bytes.
+                    *bom_pos = UTF8_BOM.len();
+                    if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                        continue;
+                    }
+                    match byte {
+                        b'{' => {
+                            self.state = FramerState::Composite {
+                                opener: b'{',
+                                closer: b'}',
+                                depth: 1,
+                                in_string: false,
+                                escaped: false,
+                            };
+                        }
+                        b'[' => {
+                            self.state = FramerState::Composite {
+                                opener: b'[',
+                                closer: b']',
+                                depth: 1,
+                                in_string: false,
+                                escaped: false,
+                            };
+                        }
+                        _ => {
+                            self.state = FramerState::Done;
+                            return true;
+                        }
+                    }
+                }
+                FramerState::Composite {
+                    opener,
+                    closer,
+                    depth,
+                    in_string,
+                    escaped,
+                } => {
+                    if *in_string {
+                        if *escaped {
+                            *escaped = false;
+                        } else if byte == b'\\' {
+                            *escaped = true;
+                        } else if byte == b'"' {
+                            *in_string = false;
+                        }
+                    } else if byte == b'"' {
+                        *in_string = true;
+                    } else if byte == *opener {
+                        *depth += 1;
+                    } else if byte == *closer {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            self.state = FramerState::Done;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        self.is_complete()
+    }
+}
+
+pub fn is_complete_top_level_json_value(data: &[u8]) -> bool {
+    let mut framer = JsonFramer::new();
+    framer.feed(data)
+}
+
+pub fn read_bounded_from_stdin(max_bytes: usize) -> Result<Vec<u8>, StatusError> {
+    if max_bytes == 0 || std::io::stdin().is_terminal() {
+        return Ok(Vec::new());
+    }
+    read_bounded_from_stdin_platform(max_bytes)
+}
+
+pub(crate) fn read_bounded_reader<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StatusError> {
+    let mut output = Vec::with_capacity(max_bytes.min(4096));
+    let mut chunk = [0_u8; 4096];
+    let mut framer = JsonFramer::new();
+
+    while output.len() < max_bytes {
+        let read_len = (max_bytes - output.len()).min(chunk.len());
+        let bytes_read = reader
+            .read(&mut chunk[..read_len])
+            .map_err(|_| StatusError::IoError)?;
+        if bytes_read == 0 {
+            break;
+        }
+        let slice = &chunk[..bytes_read];
+        output.extend_from_slice(slice);
+        if framer.feed(slice) {
+            break;
+        }
+    }
+
+    if output.len() >= max_bytes && !framer.is_complete() {
+        return Err(StatusError::PayloadTooLarge);
+    }
+    Ok(output)
+}
+
+#[cfg(not(windows))]
+fn read_bounded_from_stdin_platform(max_bytes: usize) -> Result<Vec<u8>, StatusError> {
+    unix::read_bounded(max_bytes)
+}
+
+#[cfg(windows)]
+fn read_bounded_from_stdin_platform(max_bytes: usize) -> Result<Vec<u8>, StatusError> {
+    windows::read_bounded(max_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_value_completion_handles_braces_inside_strings() {
+        assert!(is_complete_top_level_json_value(br#"{"x":"}","y":[1]}"#));
+        assert!(!is_complete_top_level_json_value(br#"{"x":"}","y":[1]"#));
+    }
+
+    #[test]
+    fn framer_handles_leading_whitespace_and_bom_across_chunks() {
+        let mut framer = JsonFramer::new();
+        assert!(!framer.feed(&[0xEF, 0xBB]));
+        assert!(!framer.feed(&[0xBF, b' ', b'\n', b'\t']));
+        assert!(!framer.feed(br#"{"model":"#));
+        assert!(!framer.feed(br#"{"id":"x\\\""}"#));
+        assert!(framer.feed(b"}"));
+    }
+
+    #[test]
+    fn framer_rejects_oversized_incomplete_reader() {
+        let payload = b"{\"a\":\"1234567890\"}";
+        let err = read_bounded_reader(&payload[..], 8).unwrap_err();
+        assert_eq!(StatusError::PayloadTooLarge, err);
+    }
+
+    #[test]
+    fn framer_stops_at_complete_object_even_with_trailing_bytes() {
+        let payload = b"  {\"ok\":true}   ";
+        let out = read_bounded_reader(&payload[..], 64).unwrap();
+        assert_eq!(payload, out.as_slice());
+    }
+}

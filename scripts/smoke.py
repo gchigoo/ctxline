@@ -39,6 +39,16 @@ def assert_contains(line: str, needle: str) -> None:
         raise RuntimeError(f"Expected output to contain {needle!r}, got {line!r}")
 
 
+def smoke_cli_flags(binary: Path) -> None:
+    help_lines = run_ctxline(binary, "", "--help")
+    if not help_lines or not help_lines[0].startswith("Usage: ctxline"):
+        raise RuntimeError(f"Unexpected --help output: {help_lines!r}")
+
+    version_line = assert_one_line(run_ctxline(binary, "", "--version"))
+    if not version_line.startswith("ctxline "):
+        raise RuntimeError(f"Unexpected --version output: {version_line!r}")
+
+
 def smoke_native(binary: Path) -> None:
     payload = '{"model":{"id":"deepseek-v4-pro[1m]"},"context_window":{"used_percentage":38.2,"total_input_tokens":380000,"total_output_tokens":2000,"context_window_size":1000000}}'
     line = assert_one_line(run_ctxline(binary, payload))
@@ -47,8 +57,53 @@ def smoke_native(binary: Path) -> None:
     assert_contains(line, "382K/1.0M")
 
 
+def smoke_antigravity(binary: Path) -> None:
+    payload = json.dumps(
+        {
+            "product": "antigravity",
+            "model": {
+                "id": "Gemini 4 Argon (Medium)",
+                "display_name": "Gemini 4 Argon (Medium)",
+                "effort": "medium",
+            },
+            "context_window": {
+                "total_input_tokens": 88244,
+                "total_output_tokens": 61074,
+                "context_window_size": 1048576,
+                "used_percentage": 14.24,
+            },
+            "agent_state": "idle",
+            "cycle_mode": "plan",
+            "vcs": {"type": "git", "branch": "main", "dirty": True},
+            "sandbox": {"enabled": True},
+            "artifact_count": 2,
+            "task_count": 1,
+            "quota": {
+                "gemini-weekly": {
+                    "remaining_fraction": 0.9378,
+                    "reset_in_seconds": 560580,
+                }
+            },
+            "cost": {"total_usd": 0.4213, "estimated": False},
+        }
+    )
+    line = assert_one_line(run_ctxline(binary, payload))
+    assert_contains(line, "READY")
+    assert_contains(line, "Gemini 4 Argon (Medium)")
+    assert_contains(line, "14.2%")
+    assert_contains(line, "149.3K/1.0M")
+    assert_contains(line, "quota 94% (6d11h)")
+    assert_contains(line, "$0.42")
+
+    two_lines = run_ctxline(binary, payload, "--layout", "two-line", "--color")
+    if len(two_lines) != 2:
+        raise RuntimeError(f"Expected 2 lines in two-line layout, got {len(two_lines)}: {two_lines!r}")
+    assert_contains(two_lines[0], "READY")
+    assert_contains(two_lines[1], "14.2%")
+
+
 def smoke_native_without_stdin_eof(binary: Path) -> None:
-    payload = '{"model":{"id":"deepseek-v4-pro[1m]"},"context_window":{"used_percentage":38.2,"total_input_tokens":380000,"total_output_tokens":2000,"context_window_size":1000000}}'
+    payload = '  {"model":{"id":"deepseek-v4-pro[1m]"},"context_window":{"used_percentage":38.2,"total_input_tokens":380000,"total_output_tokens":2000,"context_window_size":1000000}}'
     process = subprocess.Popen(
         [str(binary)],
         stdin=subprocess.PIPE,
@@ -159,7 +214,9 @@ def main() -> None:
         if not binary.exists():
             raise RuntimeError(f"Binary not found: {binary}")
 
+        smoke_cli_flags(binary)
         smoke_native(binary)
+        smoke_antigravity(binary)
         smoke_native_without_stdin_eof(binary)
         smoke_malformed_fallback(binary)
         smoke_transcript_regular(binary, scratch)

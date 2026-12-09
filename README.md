@@ -1,15 +1,31 @@
 # ctxline
 
-`ctxline` is a tiny Rust CLI for Claude Code status output. It reads a status JSON payload from stdin and prints a compact one-line context meter.
+`ctxline` is a tiny, zero-runtime-dependency Rust CLI status-line renderer for **Claude Code** and **Google Antigravity CLI (`agy`)**, built for **Windows 11**, **macOS**, and **Linux**. It reads the official status JSON payload piped to `stdin` and renders a fast, compact status line.
+
+**Claude Code output:**
 
 ```text
 deepseek-v4-pro[1m] │ ctx 38.2% │ 382K/1.0M │ ███████░░░░░░░░░░░
 ```
 
+**Google Antigravity CLI (`agy`) output (auto-detected via `"product": "antigravity"`):**
+
+```text
+READY │ Gemini 4 Argon (Medium) │ ctx 14.2% │ 149.3K/1.0M │ ███░░░░░░░░░ │ main* │ plan · sandbox │ quota 94% (6d11h) │ tasks 1 · art 2 │ $0.42
+```
+
+## Privacy & Policy Compliance
+
+`ctxline` is **100% passive and offline**:
+
+- Reads **only** the official JSON payload piped to `stdin` by Claude Code or Google Antigravity CLI (plus optional local `transcript_path` fallback).
+- Makes **zero network requests**, **never** reads OAuth tokens, credentials, browser cookies, or private/undocumented endpoints.
+- Fully compliant with Google Antigravity and Anthropic Terms of Service — safe for daily use without any rate-limit or account risk.
+
 ## Requirements
 
-- Rust `1.85+`
-- Linux, macOS, or Windows
+- Rust `1.85+` (if building from source)
+- Windows 11, macOS (Apple Silicon & Intel), or Linux
 
 ## Install
 
@@ -20,84 +36,120 @@ cd ctxline
 cargo build --release
 ```
 
-Release binaries are also available from GitHub Releases.
+Prebuilt binaries are available from GitHub Releases:
 
-| Platform | Artifact | Download path in payload |
+| Platform | Artifact | Binary path |
 | --- | --- | --- |
-| Linux | `ctxline-<version>-linux-x86_64.tar.gz` | `/path/to/ctxline` |
-| Linux ARM64 | `ctxline-<version>-linux-aarch64.tar.gz` | `/path/to/ctxline` |
-| macOS Intel | `ctxline-<version>-macos-x86_64.tar.gz` | `/path/to/ctxline` |
+| Windows 11 (x64) | `ctxline-<version>-windows-x86_64.zip` | `C:\Path\To\ctxline.exe` |
 | macOS Apple Silicon | `ctxline-<version>-macos-aarch64.tar.gz` | `/path/to/ctxline` |
-| Windows | `ctxline-<version>-windows-x86_64.zip` | `C:\Path\To\ctxline.exe` |
+| macOS Intel | `ctxline-<version>-macos-x86_64.tar.gz` | `/path/to/ctxline` |
+| Linux (x64 static musl) | `ctxline-<version>-linux-x86_64.tar.gz` | `/path/to/ctxline` |
+| Linux ARM64 (static musl) | `ctxline-<version>-linux-aarch64.tar.gz` | `/path/to/ctxline` |
 
 ### Checksum verification
 
-Each release publishes:
-
-- Per-asset SHA256 files (`*.sha256`)
-- A `SHA256SUMS` manifest
-
-Example:
+Each release publishes per-asset `*.sha256` files and a combined `SHA256SUMS` manifest:
 
 ```sh
-# Linux/macOS
-sha256sum -c ctxline-<version>-linux-x86_64.tar.gz.sha256
-sha256sum -c SHA256SUMS
-
-# macOS also has shasum if sha256sum is unavailable
+# macOS / Linux
 shasum -a 256 -c ctxline-<version>-macos-aarch64.tar.gz.sha256
+# or: sha256sum -c SHA256SUMS
 ```
 
 ```powershell
-# Windows
+# Windows 11
 Get-FileHash -Algorithm SHA256 ctxline-<version>-windows-x86_64.zip
 ```
 
+## Google Antigravity CLI (`agy`) configuration
+
+Antigravity CLI natively supports custom status-line commands via `/statusline` or `~/.gemini/antigravity-cli/settings.json`.
+
+### Quick setup inside `agy`
+
+- **macOS**: `/statusline /usr/local/bin/ctxline --color`
+- **Windows 11**: `/statusline C:\Tools\ctxline\ctxline.exe --color`
+
+### Or edit `~/.gemini/antigravity-cli/settings.json`
+
+#### macOS
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "/usr/local/bin/ctxline --color --layout single",
+    "padding": 0
+  }
+}
+```
+
+#### Windows 11
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "C:\\Tools\\ctxline\\ctxline.exe --color --layout single",
+    "padding": 0
+  }
+}
+```
+
+Use `--layout two-line` for a two-line HUD (state/model/branch/mode on line 1, context meter/quota/tasks/cost on line 2), or `--compact` for context-only output. `ctxline` automatically adapts to `terminal_width` reported by `agy`.
+
 ## Claude Code configuration
 
-Add a `statusLine` command in `~/.claude/settings.json`.
+Add a `statusLine` command in `~/.claude/settings.json`. Works seamlessly with both standard Claude Code accounts and custom API keys / third-party providers (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`), because `ctxline` relies purely on the session payload piped to `stdin` rather than Anthropic OAuth usage APIs.
 
-### macOS / Linux
-
-```json
-{
-  "statusLine": {
-    "type": "command",
-    "command": "/absolute/path/to/target/release/ctxline",
-    "padding": 1
-  }
-}
-```
-
-### Windows
-
-Use `ctxline.exe` directly:
+### macOS
 
 ```json
 {
   "statusLine": {
     "type": "command",
-    "command": "C:\\Program Files\\ctxline\\ctxline.exe",
+    "command": "/usr/local/bin/ctxline",
     "padding": 1
   }
 }
 ```
 
-## Usage
+### Windows 11
 
-```sh
-ctxline --help
-ctxline -h
-ctxline --version
-cat status.json | ctxline
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "C:\\Tools\\ctxline\\ctxline.exe",
+    "padding": 1
+  }
+}
+```
+
+## Usage & Options
+
+```text
+ctxline [OPTIONS]
+
+Options:
+  -h, --help                 show usage and exit 0
+  -V, --version              print `ctxline <version>` and exit 0
+      --mode <MODE>          output mode: auto (default), compact, antigravity
+      --compact              alias for `--mode compact`
+      --antigravity          alias for `--mode antigravity`
+      --layout <LAYOUT>      Antigravity layout: single (default), two-line
+      --color[=<WHEN>]       ANSI colors: always or never (default: never; respects NO_COLOR)
+      --no-color             disable ANSI colors
+      --bar-width <N>        progress bar width in cells (4..=64, default: 18)
 ```
 
 ## Runtime behavior
 
-1. Native token counts are preferred when `context_window.total_input_tokens` or `context_window.total_output_tokens` is available; missing count fields are treated as `0`.
-2. If counts are not available, native `used_percentage` is used for display and token estimate.
-3. If native fields are invalid or missing, transcript fallback estimation is used via `transcript_path`.
-4. If native and transcript paths both fail, `ctxline` falls back to `0/<model-window>` style context output and prints safely.
+1. Native token counts are preferred when `context_window.total_input_tokens` or `context_window.total_output_tokens` is available and within the window size; missing or `null` fields do not invalidate sibling fields.
+2. In long multi-turn sessions where cumulative totals exceed `context_window_size`, `context_window.current_usage` (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`) is used when available.
+3. If counts are absent, native `used_percentage` is used for display and token estimation.
+4. If native fields are unavailable or invalid, streaming JSONL transcript estimation is used via `transcript_path` (regular files only, bounded read, zero-DOM allocation).
+5. If both native and transcript paths fail, `ctxline` falls back safely to `0/<model-window>`.
 
 Malformed input prints:
 
@@ -105,9 +157,9 @@ Malformed input prints:
 ctxline │ no status json
 ```
 
-Model window mapping is inferred from the model id and falls back to `200K`.
-
 ## Model context windows
+
+When `context_window.context_window_size` is missing (or `0` in Antigravity CLI), `ctxline` infers the window from `model.id` (falling back to `model.display_name`):
 
 | Model match | Context window |
 | --- | ---: |
@@ -115,24 +167,20 @@ Model window mapping is inferred from the model id and falls back to `200K`.
 | `deepseek-v4-pro` | 1,000,000 |
 | `deepseek-v4-flash` | 128,000 |
 | `claude` + `1m` | 1,000,000 |
+| `gemini` | 1,000,000 |
 | unknown | 200,000 |
 
 ## Development
 
 ```sh
 cargo fmt --check
-cargo test
-cargo build --release
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
 python scripts/smoke.py target/release/ctxline
 ```
 
-On Windows, use `target\\release\\ctxline.exe` for the smoke script.
-
-## Limitations
-
-- Transcript fallback is an estimate, not exact tokenization.
-- No persistent cache is maintained for transcripts.
-- No network calls or provider SDKs are used.
+On Windows 11, use `target\release\ctxline.exe` for the smoke script.
 
 ## License
 

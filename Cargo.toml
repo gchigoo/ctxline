@@ -4,13 +4,36 @@ version = "0.1.3"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "Compact Claude Code status-line context meter"
+description = "Compact status-line context meter for Claude Code and Google Antigravity CLI"
 repository = "https://github.com/gchigoo/ctxline"
 
 [dependencies]
+serde = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
