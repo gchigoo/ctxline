@@ -176,8 +176,10 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "ctxline $GITHUB_REF_NAME" \
             --notes "ctxline $GITHUB_REF_NAME release assets. Verify downloads with SHA256SUMS or the per-asset .sha256 files." \
             --verify-tag
