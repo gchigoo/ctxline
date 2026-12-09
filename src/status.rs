@@ -52,6 +52,13 @@ impl CurrentUsage {
             .checked_add(self.cache_creation_input_tokens.unwrap_or(0))?
             .checked_add(self.cache_read_input_tokens.unwrap_or(0))
     }
+
+    /// Returns `context_tokens() + output_tokens` when `output_tokens` is also present.
+    pub fn total_tokens(&self) -> Option<u64> {
+        let context = self.context_tokens()?;
+        let output = self.output_tokens?;
+        context.checked_add(output)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

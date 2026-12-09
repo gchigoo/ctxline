@@ -169,3 +169,32 @@ fn oversized_stdin_falls_back_cleanly() {
     assert_eq!(0, code);
     assert_eq!("ctxline │ no status json", stdout.trim());
 }
+
+#[test]
+fn antigravity_multiturn_keeps_percent_and_tokens_consistent() {
+    let input = br#"{
+        "product": "antigravity",
+        "model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+        "agent_state": "working",
+        "cycle_mode": "auto",
+        "context_window": {
+            "total_input_tokens": 500000,
+            "total_output_tokens": 53800,
+            "context_window_size": 1048576,
+            "used_percentage": 25.0,
+            "current_usage": {
+                "input_tokens": 180000,
+                "output_tokens": 2000,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 82000
+            }
+        }
+    }"#;
+
+    let (code, stdout, _) = run_with_stdin(&[], input);
+    assert_eq!(0, code);
+    let line = stdout.trim();
+    assert!(line.contains("ctx 25%"));
+    assert!(line.contains("262K/1.0M"));
+    assert!(!line.contains("553.8K"));
+}

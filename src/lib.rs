@@ -142,47 +142,71 @@ pub fn context_usage_from_status_json(
     })
 }
 
+/// Maximum percentage-point divergence allowed between a candidate token count
+/// and the host's authoritative `used_percentage` before treating the count as
+/// a different metric (such as cumulative multi-turn session totals).
+const PERCENT_MATCH_TOLERANCE: f64 = 2.0;
+
 fn resolve_native_usage(status: &status::StatusInfo, max_tokens: u64) -> Option<(u64, f64)> {
-    if status.total_input_tokens.is_some() || status.total_output_tokens.is_some() {
+    let total_present = status.total_input_tokens.is_some() || status.total_output_tokens.is_some();
+    let total_raw = if total_present {
         let input_tokens = status.total_input_tokens.unwrap_or(0);
         let output_tokens = status.total_output_tokens.unwrap_or(0);
-        if let Some(sum) = input_tokens
-            .checked_add(output_tokens)
-            .filter(|&sum| sum <= max_tokens)
-        {
-            let percent = status
-                .used_percentage
-                .unwrap_or_else(|| estimate_percent(sum, max_tokens));
-            return Some((sum, percent));
-        }
-
-        // In long multi-turn sessions cumulative totals can exceed the context window;
-        // if `current_usage` is present and valid, use the live context occupancy.
-        let current_tokens = status
-            .current_usage
-            .as_ref()
-            .and_then(status::CurrentUsage::context_tokens)
-            .filter(|&sum| sum <= max_tokens)?;
-        let percent = status
-            .used_percentage
-            .unwrap_or_else(|| estimate_percent(current_tokens, max_tokens));
-        return Some((current_tokens, percent));
+        input_tokens.checked_add(output_tokens)
+    } else {
+        None
+    };
+    if total_present && total_raw.is_none() {
+        return None;
     }
+    let total_sum = total_raw.filter(|&sum| sum <= max_tokens);
 
-    if let Some(current_tokens) = status
+    let current_in = status
         .current_usage
         .as_ref()
         .and_then(status::CurrentUsage::context_tokens)
-        .filter(|&sum| sum <= max_tokens)
+        .filter(|&sum| sum <= max_tokens);
+    let current_all = status
+        .current_usage
+        .as_ref()
+        .and_then(status::CurrentUsage::total_tokens)
+        .filter(|&sum| sum <= max_tokens);
+
+    // Preserve Claude Code hardening: when cumulative `total_*_tokens` exceed
+    // `max_tokens` without a valid `current_usage`, do not let `used_percentage`
+    // mask the invalid sum. In Antigravity CLI, `total_*_tokens` are explicitly
+    // cumulative across turns and can legitimately exceed `max_tokens` while
+    // `used_percentage` still reflects live context occupancy.
+    if status.product != Product::Antigravity
+        && total_present
+        && total_sum.is_none()
+        && current_in.is_none()
     {
-        let percent = status
-            .used_percentage
-            .unwrap_or_else(|| estimate_percent(current_tokens, max_tokens));
-        return Some((current_tokens, percent));
+        return None;
     }
 
-    let percent = status.used_percentage?;
-    Some((estimate_tokens_from_percent(percent, max_tokens), percent))
+    if let Some(percent) = status.used_percentage {
+        let mut best: Option<(u64, f64)> = None;
+        for candidate in [current_in, current_all, total_sum].into_iter().flatten() {
+            let diff = (estimate_percent(candidate, max_tokens) - percent).abs();
+            if diff <= PERCENT_MATCH_TOLERANCE && best.is_none_or(|(_, best_diff)| diff < best_diff)
+            {
+                best = Some((candidate, diff));
+            }
+        }
+        if let Some((tokens, _)) = best {
+            return Some((tokens, percent));
+        }
+        return Some((estimate_tokens_from_percent(percent, max_tokens), percent));
+    }
+
+    if let Some(tokens) = current_in {
+        return Some((tokens, estimate_percent(tokens, max_tokens)));
+    }
+    if let Some(tokens) = total_sum {
+        return Some((tokens, estimate_percent(tokens, max_tokens)));
+    }
+    None
 }
 
 pub fn render_status_json(input: &[u8], options: &Options) -> String {
@@ -411,5 +435,69 @@ mod tests {
         assert_eq!(Mode::Native, usage.mode);
         assert_eq!(60_000, usage.used_tokens);
         assert_eq!(1_000_000, usage.max_tokens);
+    }
+
+    #[test]
+    fn prefers_current_usage_over_divergent_cumulative_totals() {
+        let input = br#"{
+            "product": "antigravity",
+            "model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+            "context_window": {
+                "total_input_tokens": 500000,
+                "total_output_tokens": 53800,
+                "context_window_size": 1048576,
+                "used_percentage": 25.0,
+                "current_usage": {
+                    "input_tokens": 180000,
+                    "output_tokens": 2000,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 82000
+                }
+            }
+        }"#;
+        let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
+        assert_eq!(Mode::Native, usage.mode);
+        assert_eq!(262_000, usage.used_tokens);
+        assert_eq!(1_048_576, usage.max_tokens);
+        assert!((usage.percent - 25.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn derives_tokens_from_used_percentage_when_cumulative_totals_diverge_without_current_usage() {
+        let input = br#"{
+            "product": "antigravity",
+            "model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+            "context_window": {
+                "total_input_tokens": 500000,
+                "total_output_tokens": 53800,
+                "context_window_size": 1048576,
+                "used_percentage": 25.0,
+                "current_usage": null
+            }
+        }"#;
+        let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
+        assert_eq!(Mode::Native, usage.mode);
+        assert_eq!(262_144, usage.used_tokens);
+        assert_eq!(1_048_576, usage.max_tokens);
+        assert!((usage.percent - 25.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn antigravity_long_session_past_window_cumulative_still_uses_percentage_when_current_null() {
+        let input = br#"{
+            "product": "antigravity",
+            "model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+            "context_window": {
+                "total_input_tokens": 1400000,
+                "total_output_tokens": 120000,
+                "context_window_size": 1048576,
+                "used_percentage": 35.0,
+                "current_usage": null
+            }
+        }"#;
+        let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
+        assert_eq!(Mode::Native, usage.mode);
+        assert_eq!(367_001, usage.used_tokens);
+        assert!((usage.percent - 35.0).abs() < 0.0001);
     }
 }
