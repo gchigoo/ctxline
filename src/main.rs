@@ -189,16 +189,67 @@ fn parse_speed_window(value: &str) -> Result<u64, String> {
 
 fn write_stdout_line(text: &str) -> ExitCode {
     let mut stdout = io::stdout().lock();
+    write_stdout_line_with(&mut stdout, text, |msg| {
+        let _ = writeln!(io::stderr().lock(), "{msg}");
+    })
+}
+
+fn write_stdout_line_with<W: Write, F: FnOnce(&str)>(
+    stdout: &mut W,
+    text: &str,
+    report_err: F,
+) -> ExitCode {
     match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) if err.kind() == ErrorKind::BrokenPipe => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Err(err) if is_benign_stdout_error(&err) => ExitCode::SUCCESS,
+        Err(err) => {
+            report_err(&format!("ctxline: stdout write failed: {err}"));
+            ExitCode::FAILURE
+        }
     }
+}
+
+fn is_benign_stdout_error(err: &io::Error) -> bool {
+    err.kind() == ErrorKind::BrokenPipe || is_benign_windows_stdout_error(err)
+}
+
+#[cfg(windows)]
+fn is_benign_windows_stdout_error(err: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+    };
+    err.raw_os_error()
+        .and_then(|c| u32::try_from(c).ok())
+        .is_some_and(|code| {
+            matches!(
+                code,
+                ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
+            )
+        })
+}
+
+#[cfg(not(windows))]
+fn is_benign_windows_stdout_error(_err: &io::Error) -> bool {
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FailingWriter {
+        make_err: fn() -> io::Error,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err((self.make_err)())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -253,5 +304,39 @@ mod tests {
         assert!(parse_args(&os(&["--bar-width", "2"]), false).is_err());
         assert!(parse_args(&os(&["--mode", "invalid"]), false).is_err());
         assert!(parse_args(&os(&["--speed-window", "2"]), false).is_err());
+    }
+
+    #[test]
+    fn benign_stdout_pipe_errors_succeed_silently() {
+        let mut broken = FailingWriter {
+            make_err: || io::Error::new(ErrorKind::BrokenPipe, "pipe closed"),
+        };
+        let mut reported = String::new();
+        let code = write_stdout_line_with(&mut broken, "hello", |msg| reported.push_str(msg));
+        assert_eq!(ExitCode::SUCCESS, code);
+        assert!(reported.is_empty());
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
+            assert!(is_benign_stdout_error(&io::Error::from_raw_os_error(
+                i32::try_from(ERROR_NO_DATA).unwrap()
+            )));
+            assert!(is_benign_stdout_error(&io::Error::from_raw_os_error(
+                i32::try_from(ERROR_PIPE_NOT_CONNECTED).unwrap()
+            )));
+        }
+    }
+
+    #[test]
+    fn unexpected_stdout_errors_report_reason_and_fail() {
+        let mut failing = FailingWriter {
+            make_err: || io::Error::new(ErrorKind::PermissionDenied, "access denied"),
+        };
+        let mut reported = String::new();
+        let code = write_stdout_line_with(&mut failing, "hello", |msg| reported.push_str(msg));
+        assert_eq!(ExitCode::FAILURE, code);
+        assert!(reported.contains("ctxline: stdout write failed:"));
+        assert!(reported.contains("access denied"));
     }
 }
