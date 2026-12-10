@@ -198,3 +198,44 @@ fn antigravity_multiturn_keeps_percent_and_tokens_consistent() {
     assert!(line.contains("262K/1.0M"));
     assert!(!line.contains("553.8K"));
 }
+
+#[test]
+fn speed_flag_reports_tok_per_sec_across_invocations() {
+    let session = format!("ctxline-cli-speed-{}", std::process::id());
+    let first = serde_json::json!({
+        "product": "antigravity",
+        "conversation_id": session,
+        "model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+        "agent_state": "working",
+        "context_window": {
+            "total_input_tokens": 100_000,
+            "total_output_tokens": 1_000,
+            "context_window_size": 1_000_000,
+            "used_percentage": 10.0
+        }
+    });
+    let (code, first_out, _) = run_with_stdin(&["--speed"], first.to_string().as_bytes());
+    assert_eq!(0, code);
+    assert!(!first_out.contains("tok/s"));
+
+    std::thread::sleep(std::time::Duration::from_millis(600));
+
+    let second = serde_json::json!({
+        "product": "antigravity",
+        "conversation_id": session,
+        "model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+        "agent_state": "idle",
+        "context_window": {
+            "total_input_tokens": 100_000,
+            "total_output_tokens": 1_060,
+            "context_window_size": 1_000_000,
+            "used_percentage": 10.0
+        }
+    });
+    let (code, second_out, _) = run_with_stdin(&["--speed"], second.to_string().as_bytes());
+    assert_eq!(0, code);
+    assert!(
+        second_out.contains("tok/s"),
+        "expected tok/s in output, got: {second_out:?}"
+    );
+}

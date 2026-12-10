@@ -18,10 +18,12 @@ Options:\n\
       --layout <LAYOUT>      Antigravity layout: single (default), two-line\n\
       --color[=<WHEN>]       ANSI colors: always or never (default: never; respects NO_COLOR)\n\
       --no-color             disable ANSI colors\n\
-      --bar-width <N>        progress bar width in cells (4..=64, default: 18)\n\n\
+      --bar-width <N>        progress bar width in cells (4..=64, default: 18)\n\
+      --speed                show estimated output token throughput (tok/s) via local temp cache\n\
+      --speed-window <SECS>  enable speed with rolling window in seconds (5..=3600)\n\n\
 Examples:\n\
   printf '{\"context_window\":{...}}' | ctxline\n\
-  ctxline --color --layout two-line < agy-status.json\n\
+  ctxline --color --speed --layout single < agy-status.json\n\
   ctxline --help\n\
   ctxline --version";
 
@@ -72,6 +74,13 @@ fn parse_args(args: &[OsString], no_color_env: bool) -> Result<CliAction, String
             "--antigravity" => options.render_mode = RenderMode::Antigravity,
             "--color" => color_requested = Some(ColorMode::Always),
             "--no-color" => color_requested = Some(ColorMode::Never),
+            "--speed" => options.show_speed = true,
+            "--speed-window" => {
+                index += 1;
+                let value = next_arg_value(args, index, "--speed-window")?;
+                options.show_speed = true;
+                options.speed_window_secs = Some(parse_speed_window(value)?);
+            }
             "--mode" => {
                 index += 1;
                 let value = next_arg_value(args, index, "--mode")?;
@@ -98,6 +107,11 @@ fn parse_args(args: &[OsString], no_color_env: bool) -> Result<CliAction, String
             }
             _ if arg.starts_with("--bar-width=") => {
                 options.bar_width = parse_bar_width(&arg["--bar-width=".len()..])?;
+            }
+            _ if arg.starts_with("--speed-window=") => {
+                options.show_speed = true;
+                options.speed_window_secs =
+                    Some(parse_speed_window(&arg["--speed-window=".len()..])?);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -161,6 +175,18 @@ fn parse_bar_width(value: &str) -> Result<usize, String> {
     Ok(parsed)
 }
 
+fn parse_speed_window(value: &str) -> Result<u64, String> {
+    let parsed: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid speed window '{value}' (expected integer 5..=3600)"))?;
+    if !(5..=3_600).contains(&parsed) {
+        return Err(format!(
+            "speed window {parsed} out of range (expected integer 5..=3600)"
+        ));
+    }
+    Ok(parsed)
+}
+
 fn write_stdout_line(text: &str) -> ExitCode {
     let mut stdout = io::stdout().lock();
     match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
@@ -199,6 +225,7 @@ mod tests {
                 "--color",
                 "--bar-width",
                 "12",
+                "--speed-window=45",
             ]),
             false,
         )
@@ -209,11 +236,15 @@ mod tests {
         assert_eq!(LayoutMode::TwoLine, opts.layout_mode);
         assert_eq!(ColorMode::Always, opts.color_mode);
         assert_eq!(12, opts.bar_width);
+        assert!(opts.show_speed);
+        assert_eq!(Some(45), opts.speed_window_secs);
 
-        let CliAction::Run(muted) = parse_args(&os(&["--color"]), true).unwrap() else {
+        let CliAction::Run(muted) = parse_args(&os(&["--color", "--speed"]), true).unwrap() else {
             panic!("expected Run");
         };
         assert_eq!(ColorMode::Never, muted.color_mode);
+        assert!(muted.show_speed);
+        assert!(muted.speed_window_secs.is_none());
     }
 
     #[test]
@@ -221,5 +252,6 @@ mod tests {
         assert!(parse_args(&os(&["--bogus"]), false).is_err());
         assert!(parse_args(&os(&["--bar-width", "2"]), false).is_err());
         assert!(parse_args(&os(&["--mode", "invalid"]), false).is_err());
+        assert!(parse_args(&os(&["--speed-window", "2"]), false).is_err());
     }
 }

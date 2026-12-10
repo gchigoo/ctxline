@@ -1,10 +1,12 @@
 pub mod format;
 pub mod models;
+pub mod speed;
 pub mod status;
 pub mod stdin;
 pub mod transcript;
 
 use models::context_window_for_model_candidates;
+use speed::{SpeedConfig, update_speed_for_status};
 use status::{AntigravityInfo, Product, StatusError, parse_status_input};
 use std::path::Path;
 use transcript::{EstimateOptions, estimate_from_jsonl_file};
@@ -51,6 +53,8 @@ pub struct Options {
     pub color_mode: ColorMode,
     pub render_mode: RenderMode,
     pub layout_mode: LayoutMode,
+    pub show_speed: bool,
+    pub speed_window_secs: Option<u64>,
 }
 
 impl Default for Options {
@@ -63,6 +67,8 @@ impl Default for Options {
             color_mode: ColorMode::Never,
             render_mode: RenderMode::Auto,
             layout_mode: LayoutMode::Single,
+            show_speed: false,
+            speed_window_secs: None,
         }
     }
 }
@@ -75,6 +81,7 @@ pub struct ContextUsage {
     pub max_tokens: u64,
     pub percent: f64,
     pub mode: Mode,
+    pub speed_tok_per_sec: Option<f64>,
     pub antigravity: AntigravityInfo,
 }
 
@@ -98,6 +105,16 @@ pub fn context_usage_from_status_json(
     } else {
         resolve_native_usage(&status, max_tokens)
     };
+    let speed_tok_per_sec = if options.show_speed {
+        update_speed_for_status(
+            &status,
+            SpeedConfig {
+                window_secs: options.speed_window_secs,
+            },
+        )
+    } else {
+        None
+    };
     let antigravity = status.antigravity;
 
     if let Some((used_tokens, percent)) = native_usage {
@@ -108,6 +125,7 @@ pub fn context_usage_from_status_json(
             max_tokens,
             percent,
             mode: Mode::Native,
+            speed_tok_per_sec,
             antigravity,
         });
     }
@@ -127,6 +145,7 @@ pub fn context_usage_from_status_json(
             max_tokens,
             percent: estimate_percent(used_tokens, max_tokens),
             mode: Mode::Transcript,
+            speed_tok_per_sec,
             antigravity,
         });
     }
@@ -138,6 +157,7 @@ pub fn context_usage_from_status_json(
         max_tokens,
         percent: 0.0,
         mode: Mode::Fallback,
+        speed_tok_per_sec,
         antigravity,
     })
 }
@@ -322,6 +342,7 @@ mod tests {
             max_tokens: models::FLASH_WINDOW,
             percent: 2.5,
             mode: Mode::Transcript,
+            speed_tok_per_sec: None,
             antigravity: AntigravityInfo::default(),
         };
         let line = format::format_context_line(&usage, &Options::default());

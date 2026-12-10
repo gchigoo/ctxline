@@ -113,6 +113,7 @@ pub struct AntigravityInfo {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatusInfo {
     pub product: Product,
+    pub session_id: Option<String>,
     pub model_display_name: Option<String>,
     pub model_id: Option<String>,
     pub used_percentage: Option<f64>,
@@ -144,6 +145,9 @@ pub fn parse_status_input(bytes: &[u8]) -> Result<StatusInfo, StatusError> {
             info.product = Product::Antigravity;
         }
     }
+
+    info.session_id =
+        non_empty_str(obj.get("conversation_id")).or_else(|| non_empty_str(obj.get("session_id")));
 
     if let Some(model_obj) = obj.get("model").and_then(Value::as_object) {
         info.model_display_name = non_empty_str(model_obj.get("display_name"));

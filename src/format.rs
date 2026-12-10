@@ -33,6 +33,7 @@ pub fn format_context_line(usage: &ContextUsage, options: &Options) -> String {
             usage.used_tokens,
             usage.max_tokens,
             options.bar_width,
+            usage.speed_tok_per_sec,
             options.color_mode,
         )
     }
@@ -116,6 +117,7 @@ pub fn format_status_line(
         used_tokens,
         max_tokens,
         bar_width,
+        None,
         ColorMode::Never,
     )
 }
@@ -126,6 +128,7 @@ fn format_compact_status_line(
     used_tokens: u64,
     max_tokens: u64,
     bar_width: usize,
+    speed_tok_per_sec: Option<f64>,
     color_mode: ColorMode,
 ) -> String {
     let model_text = sanitize_model_text(model);
@@ -133,15 +136,24 @@ fn format_compact_status_line(
     let used_text = format_tokens(used_tokens);
     let max_text = format_tokens(max_tokens);
     let bar_text = format_bar(percent, bar_width);
+    let speed_seg = speed_tok_per_sec.and_then(|rate| format_speed(rate, color_mode));
 
     if color_mode == ColorMode::Never {
-        return format!("{model_text} │ ctx {pct_text}% │ {used_text}/{max_text} │ {bar_text}");
+        let base = format!("{model_text} │ ctx {pct_text}% │ {used_text}/{max_text} │ {bar_text}");
+        return match speed_seg {
+            Some(speed) => format!("{base}{SEP_PLAIN}{speed}"),
+            None => base,
+        };
     }
 
     let pct_color = usage_color(percent);
-    format!(
+    let base = format!(
         "{FG_WHITE}{BOLD}{model_text}{RESET}{SEP_COLOR}ctx {pct_color}{pct_text}%{RESET}{SEP_COLOR}{used_text}/{max_text}{SEP_COLOR}{pct_color}{bar_text}{RESET}"
-    )
+    );
+    match speed_seg {
+        Some(speed) => format!("{base}{SEP_COLOR}{speed}"),
+        None => base,
+    }
 }
 
 pub fn sanitize_model_text(model: &str) -> String {
@@ -229,6 +241,9 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
     let bar_seg = paint(&format_bar(usage.percent, bar_width), pct_color, color);
 
     let quota_seg = ag.quota.as_ref().and_then(|q| format_quota(q, color));
+    let speed_seg = usage
+        .speed_tok_per_sec
+        .and_then(|rate| format_speed(rate, color));
     let activity_seg = format_activity(ag, color);
     let cost_seg = ag.cost.as_ref().and_then(|c| format_cost(c, color));
 
@@ -244,15 +259,22 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
             required.push(model_seg);
             required.push(ctx_seg);
 
-            let mut optional = Vec::with_capacity(7);
+            let mut optional = Vec::with_capacity(8);
             if width.is_none_or(|w| w >= 68) {
                 optional.push(tokens_seg);
             }
             optional.push(bar_seg);
             optional.extend(
-                [badge_seg, quota_seg, vcs_seg, activity_seg, cost_seg]
-                    .into_iter()
-                    .flatten(),
+                [
+                    badge_seg,
+                    quota_seg,
+                    speed_seg,
+                    vcs_seg,
+                    activity_seg,
+                    cost_seg,
+                ]
+                .into_iter()
+                .flatten(),
             );
 
             join_within_width(&required, &optional, width, color)
@@ -270,12 +292,16 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
 
             let mut line2_req = Vec::with_capacity(2);
             line2_req.push(ctx_seg);
-            let mut line2_opt = Vec::with_capacity(5);
+            let mut line2_opt = Vec::with_capacity(6);
             if width.is_none_or(|w| w >= 55) {
                 line2_opt.push(tokens_seg);
             }
             line2_opt.push(bar_seg);
-            line2_opt.extend([quota_seg, activity_seg, cost_seg].into_iter().flatten());
+            line2_opt.extend(
+                [quota_seg, speed_seg, activity_seg, cost_seg]
+                    .into_iter()
+                    .flatten(),
+            );
 
             let line1 = join_within_width(&line1_req, &line1_opt, width, color);
             let line2 = join_within_width(&line2_req, &line2_opt, width, color);
@@ -463,6 +489,27 @@ fn format_cost(cost: &CostInfo, color: ColorMode) -> Option<String> {
     Some(paint(&text, FG_GRAY, color))
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn format_speed_value(tok_per_sec: f64) -> Option<String> {
+    if !tok_per_sec.is_finite() || tok_per_sec <= 0.0 || tok_per_sec > 10_000.0 {
+        return None;
+    }
+    let tenths = (tok_per_sec * 10.0).round() as u64;
+    if tenths == 0 {
+        return None;
+    }
+    if tenths >= 1_000 || tenths % 10 == 0 {
+        Some(format!("{} tok/s", (tenths + 5) / 10))
+    } else {
+        Some(format!("{}.{} tok/s", tenths / 10, tenths % 10))
+    }
+}
+
+fn format_speed(tok_per_sec: f64, color: ColorMode) -> Option<String> {
+    let text = format_speed_value(tok_per_sec)?;
+    Some(paint(&text, FG_CYAN, color))
+}
+
 fn usage_color(percent: f64) -> &'static str {
     let tenths = displayed_tenths(percent);
     if tenths >= 850 {
@@ -647,6 +694,7 @@ mod tests {
             max_tokens: 1_048_576,
             percent: 25.0,
             mode: Mode::Native,
+            speed_tok_per_sec: None,
             antigravity: AntigravityInfo {
                 agent_state: Some("working".to_string()),
                 terminal_width: Some(48),
@@ -657,6 +705,15 @@ mod tests {
         assert!(line.contains("WORKING"));
         assert!(line.contains("ctx 25%"));
         assert!(visible_display_width(&line) <= 48);
+    }
+
+    #[test]
+    fn formats_speed_values_cleanly() {
+        assert_eq!(Some("68.4 tok/s".to_string()), format_speed_value(68.42));
+        assert_eq!(Some("68 tok/s".to_string()), format_speed_value(68.0));
+        assert_eq!(Some("142 tok/s".to_string()), format_speed_value(142.4));
+        assert_eq!(None, format_speed_value(0.0));
+        assert_eq!(None, format_speed_value(f64::NAN));
     }
 
     #[test]
@@ -678,6 +735,7 @@ mod tests {
             max_tokens: 1_048_576,
             percent: 14.24,
             mode: Mode::Native,
+            speed_tok_per_sec: Some(74.2),
             antigravity: AntigravityInfo {
                 agent_state: Some("idle".to_string()),
                 model_effort: Some("medium".to_string()),
@@ -723,6 +781,7 @@ mod tests {
             max_tokens: 1_000_000,
             percent: 50.0,
             mode: Mode::Native,
+            speed_tok_per_sec: Some(88.5),
             antigravity: AntigravityInfo {
                 agent_state: Some("working".to_string()),
                 model_effort: Some("high".to_string()),

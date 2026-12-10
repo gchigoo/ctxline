@@ -67,8 +67,8 @@ Antigravity CLI natively supports custom status-line commands via `/statusline` 
 
 ### Quick setup inside `agy`
 
-- **macOS**: `/statusline /usr/local/bin/ctxline --color`
-- **Windows 11**: `/statusline C:\Tools\ctxline\ctxline.exe --color`
+- **macOS**: `/statusline /usr/local/bin/ctxline --color` (add `--speed` to show `tok/s`)
+- **Windows 11**: `/statusline C:\Tools\ctxline\ctxline.exe --color` (add `--speed` to show `tok/s`)
 
 ### Or edit `~/.gemini/antigravity-cli/settings.json`
 
@@ -141,7 +141,17 @@ Options:
       --color[=<WHEN>]       ANSI colors: always or never (default: never; respects NO_COLOR)
       --no-color             disable ANSI colors
       --bar-width <N>        progress bar width in cells (4..=64, default: 18)
+      --speed                show estimated output token throughput (tok/s) via local temp cache
+      --speed-window <SECS>  enable speed with rolling window in seconds (5..=3600)
 ```
+
+### Optional `--speed` throughput meter
+
+- Disabled by default so `ctxline` performs **zero disk writes** unless you opt in.
+- When enabled with `--speed`, stores a tiny per-session sample file in the OS temp directory (`ctxline-speed`, auto-pruned after 24h) — still **100% offline** with zero network calls or credential access.
+- On **Antigravity CLI**, default `--speed` tracks active generation states (`working` / `thinking`) and excludes `idle`, `tool_use`, `reviewing`, and confirmation wait time.
+- On **Claude Code** (or when `--speed-window <SECS>` is passed), computes rolling-window output throughput while trimming leading idle time before each burst.
+- Because `ctxline` reads only `stdin` snapshots (not raw SSE streams), `--speed` measures effective output throughput (which may include TTFT / thinking time when the host updates `total_output_tokens` at turn end).
 
 ## Runtime behavior
 
