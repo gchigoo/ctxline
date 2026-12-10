@@ -37,7 +37,7 @@ fn read_pipe(handle: HANDLE, max_bytes: usize) -> Result<Vec<u8>, StatusError> {
     let mut output = Vec::with_capacity(max_bytes.min(4096));
     let mut chunk = [0_u8; 4096];
     let mut framer = JsonFramer::new();
-    let mut deadline = Instant::now() + STDIN_PIPE_TIMEOUT;
+    let deadline = Instant::now() + STDIN_PIPE_TIMEOUT;
 
     while output.len() < max_bytes {
         let mut available = 0_u32;
@@ -100,7 +100,6 @@ fn read_pipe(handle: HANDLE, max_bytes: usize) -> Result<Vec<u8>, StatusError> {
         if framer.feed(slice) {
             break;
         }
-        deadline = Instant::now() + STDIN_PIPE_TIMEOUT;
     }
 
     if output.len() >= max_bytes && !framer.is_complete() {

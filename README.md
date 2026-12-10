@@ -145,9 +145,9 @@ Options:
 
 ## Runtime behavior
 
-1. Native token counts are preferred when `context_window.total_input_tokens` or `context_window.total_output_tokens` is available and within the window size; missing or `null` fields do not invalidate sibling fields.
-2. In long multi-turn sessions where cumulative totals exceed `context_window_size`, `context_window.current_usage` (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`) is used when available.
-3. If counts are absent, native `used_percentage` is used for display and token estimation.
+1. When `context_window.used_percentage` is present, `ctxline` selects the token count (`current_usage` vs `total_input_tokens + total_output_tokens`) that aligns with the host's authoritative `used_percentage`, preventing multi-turn cumulative totals from disagreeing with live context occupancy; if no reported count aligns (for example after `/compact` or while `current_usage` is `null`), token display is derived from `used_percentage`.
+2. When `used_percentage` is absent or `null`, `current_usage` (`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`) is preferred over cumulative `total_*_tokens`; `null` fields never invalidate sibling native fields.
+3. For Antigravity CLI multi-bucket `quota` payloads, `ctxline` prioritizes the enabled bucket matching the active model family before falling back to the lowest remaining enabled bucket.
 4. If native fields are unavailable or invalid, streaming JSONL transcript estimation is used via `transcript_path` (regular files only, bounded read, zero-DOM allocation).
 5. If both native and transcript paths fail, `ctxline` falls back safely to `0/<model-window>`.
 

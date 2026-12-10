@@ -2,6 +2,8 @@ use serde_json::{Map, Value};
 use std::fmt;
 
 pub const MAX_NATIVE_CONTEXT_WINDOW_SIZE: u64 = 100_000_000;
+const MAX_COST_USD: f64 = 1_000_000.0;
+const MAX_QUOTA_AMOUNT: f64 = 1_000_000_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusError {
@@ -154,7 +156,14 @@ pub fn parse_status_input(bytes: &[u8]) -> Result<StatusInfo, StatusError> {
     }
 
     info.transcript_path = non_empty_str(obj.get("transcript_path"));
-    parse_antigravity_fields(obj, &mut info.antigravity);
+    let model_hint = info.preferred_model_name().map(ToOwned::to_owned);
+    let model_id_hint = info.model_id.clone();
+    parse_antigravity_fields(
+        obj,
+        &mut info.antigravity,
+        model_id_hint.as_deref(),
+        model_hint.as_deref(),
+    );
 
     Ok(info)
 }
@@ -233,7 +242,12 @@ fn parse_current_usage(obj: &Map<String, Value>) -> Option<CurrentUsage> {
     if invalid { None } else { Some(usage) }
 }
 
-fn parse_antigravity_fields(obj: &Map<String, Value>, ag: &mut AntigravityInfo) {
+fn parse_antigravity_fields(
+    obj: &Map<String, Value>,
+    ag: &mut AntigravityInfo,
+    model_id: Option<&str>,
+    model_display: Option<&str>,
+) {
     ag.agent_state = non_empty_str(obj.get("agent_state"));
     ag.cycle_mode = non_empty_str(obj.get("cycle_mode"));
     ag.plan_tier = non_empty_str(obj.get("plan_tier"));
@@ -300,14 +314,14 @@ fn parse_antigravity_fields(obj: &Map<String, Value>, ag: &mut AntigravityInfo) 
     }
 
     if let Some(quota_map) = obj.get("quota").and_then(Value::as_object) {
-        ag.quota = select_primary_quota(quota_map);
+        ag.quota = select_primary_quota(quota_map, model_id, model_display);
     }
 
     if let Some(cost_obj) = obj.get("cost").and_then(Value::as_object) {
         if let Some(total_usd) = cost_obj
             .get("total_usd")
             .and_then(number_to_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0)
+            .filter(|v| v.is_finite() && (0.0..=MAX_COST_USD).contains(v))
         {
             let estimated = cost_obj
                 .get("estimated")
@@ -321,10 +335,12 @@ fn parse_antigravity_fields(obj: &Map<String, Value>, ag: &mut AntigravityInfo) 
     }
 }
 
-fn select_primary_quota(quota_map: &Map<String, Value>) -> Option<QuotaEntry> {
-    let mut best_fraction: Option<QuotaEntry> = None;
-    let mut first_amount: Option<QuotaEntry> = None;
-
+fn select_primary_quota(
+    quota_map: &Map<String, Value>,
+    model_id: Option<&str>,
+    model_display: Option<&str>,
+) -> Option<QuotaEntry> {
+    let mut candidates = Vec::new();
     for (bucket, raw) in quota_map {
         let Some(entry) = raw.as_object() else {
             continue;
@@ -343,33 +359,80 @@ fn select_primary_quota(quota_map: &Map<String, Value>) -> Option<QuotaEntry> {
         let remaining_amount = entry
             .get("remaining_amount")
             .and_then(number_to_f64)
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        let reset_in_seconds = entry.get("reset_in_seconds").and_then(number_to_u64);
+            .filter(|v| v.is_finite() && (0.0..=MAX_QUOTA_AMOUNT).contains(v));
+        if remaining_fraction.is_none() && remaining_amount.is_none() {
+            continue;
+        }
+        let reset_in_seconds = entry
+            .get("reset_in_seconds")
+            .and_then(number_to_u64_rounded);
+        let score = quota_bucket_affinity(bucket, model_id, model_display);
+        candidates.push((
+            score,
+            QuotaEntry {
+                bucket: bucket.clone(),
+                remaining_fraction,
+                remaining_amount,
+                reset_in_seconds,
+            },
+        ));
+    }
 
-        if let Some(frac) = remaining_fraction {
+    let max_score = candidates.iter().map(|(score, _)| *score).max()?;
+    let mut best_fraction: Option<QuotaEntry> = None;
+    let mut first_amount: Option<QuotaEntry> = None;
+
+    for (score, entry) in candidates {
+        if score != max_score {
+            continue;
+        }
+        if let Some(frac) = entry.remaining_fraction {
             let replace = match &best_fraction {
                 None => true,
                 Some(current) => current.remaining_fraction.is_none_or(|c| frac < c),
             };
             if replace {
-                best_fraction = Some(QuotaEntry {
-                    bucket: bucket.clone(),
-                    remaining_fraction: Some(frac),
-                    remaining_amount,
-                    reset_in_seconds,
-                });
+                best_fraction = Some(entry);
             }
-        } else if remaining_amount.is_some() && first_amount.is_none() {
-            first_amount = Some(QuotaEntry {
-                bucket: bucket.clone(),
-                remaining_fraction: None,
-                remaining_amount,
-                reset_in_seconds,
-            });
+        } else if first_amount.is_none() {
+            first_amount = Some(entry);
         }
     }
 
     best_fraction.or(first_amount)
+}
+
+fn quota_bucket_affinity(bucket: &str, model_id: Option<&str>, model_display: Option<&str>) -> u8 {
+    let bucket_lower = bucket.to_ascii_lowercase();
+    let mut combined_model = String::new();
+    if let Some(id) = model_id {
+        combined_model.push_str(&id.to_ascii_lowercase());
+        combined_model.push(' ');
+    }
+    if let Some(display) = model_display {
+        combined_model.push_str(&display.to_ascii_lowercase());
+    }
+    if combined_model.trim().is_empty() {
+        return 0;
+    }
+
+    let families = ["gemini", "claude", "deepseek", "gpt"];
+    let tiers = [
+        "flash", "pro", "opus", "sonnet", "haiku", "argon", "neon", "hydrogen",
+    ];
+
+    let family_hit = families
+        .iter()
+        .any(|kw| combined_model.contains(kw) && bucket_lower.contains(kw));
+    let tier_hit = tiers
+        .iter()
+        .any(|kw| combined_model.contains(kw) && bucket_lower.contains(kw));
+
+    match (family_hit, tier_hit) {
+        (true, true) => 2,
+        (true, false) | (false, true) => 1,
+        (false, false) => 0,
+    }
 }
 
 fn non_empty_str(value: Option<&Value>) -> Option<String> {
@@ -419,6 +482,20 @@ fn number_to_u64(value: &Value) -> Option<u64> {
         return Some(unsigned);
     }
     exact_u64_from_float(number.as_f64()?)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn number_to_u64_rounded(value: &Value) -> Option<u64> {
+    const MAX_EXACT_FLOAT_INTEGER: f64 = 9_007_199_254_740_992.0;
+    let number = value.as_number()?;
+    if let Some(unsigned) = number.as_u64() {
+        return Some(unsigned);
+    }
+    let raw = number.as_f64()?;
+    if !raw.is_finite() || !(0.0..=MAX_EXACT_FLOAT_INTEGER).contains(&raw) {
+        return None;
+    }
+    Some(raw.round() as u64)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -575,5 +652,24 @@ mod tests {
         let cost = status.antigravity.cost.as_ref().unwrap();
         assert!((cost.total_usd - 0.4213).abs() < 0.0001);
         assert!(cost.estimated);
+    }
+
+    #[test]
+    fn quota_prefers_active_model_family_and_accepts_float_reset_seconds() {
+        let raw = br#"{
+            "product": "antigravity",
+            "model": {"id": "Gemini 4 Neon (XHigh)"},
+            "quota": {
+                "claude-weekly": {"remaining_fraction": 0.0, "reset_in_seconds": 3600},
+                "gemini-weekly": {"remaining_fraction": 0.85, "reset_in_seconds": 7200.4}
+            },
+            "cost": {"total_usd": 1e300}
+        }"#;
+        let status = parse_status_input(raw).unwrap();
+        let quota = status.antigravity.quota.as_ref().unwrap();
+        assert_eq!("gemini-weekly", quota.bucket);
+        assert!((quota.remaining_fraction.unwrap() - 0.85).abs() < 0.0001);
+        assert_eq!(Some(7_200), quota.reset_in_seconds);
+        assert!(status.antigravity.cost.is_none());
     }
 }

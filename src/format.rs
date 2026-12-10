@@ -47,9 +47,12 @@ pub fn clamp_percent(raw: f64) -> f64 {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn displayed_tenths(percent: f64) -> u64 {
+    (clamp_percent(percent) * 10.0).round() as u64
+}
+
 pub fn format_percent(percent: f64) -> String {
-    let value = clamp_percent(percent);
-    let tenths = (value * 10.0).round() as u64;
+    let tenths = displayed_tenths(percent);
     if tenths % 10 == 0 {
         format!("{}", tenths / 10)
     } else {
@@ -85,8 +88,8 @@ fn format_with_unit(token_count: u64, unit: u64, suffix: &str, force_decimal: bo
     clippy::cast_precision_loss
 )]
 pub fn format_bar(percent: f64, width: usize) -> String {
-    let safe_percent = clamp_percent(percent);
-    let filled = ((safe_percent * width as f64) / 100.0)
+    let display_percent = displayed_tenths(percent) as f64 / 10.0;
+    let filled = ((display_percent * width as f64) / 100.0)
         .round()
         .clamp(0.0, width as f64) as usize;
     let mut bar = String::with_capacity(width * "█".len());
@@ -148,7 +151,11 @@ pub fn sanitize_model_text(model: &str) -> String {
 fn sanitize_utf8_text(input: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_bytes));
     for ch in input.chars() {
-        let safe_ch = if ch.is_control() { '?' } else { ch };
+        let safe_ch = if ch.is_control() || is_unsafe_unicode_format(ch) {
+            '?'
+        } else {
+            ch
+        };
         let needed = safe_ch.len_utf8();
         if out.len() + needed > max_bytes {
             break;
@@ -156,6 +163,13 @@ fn sanitize_utf8_text(input: &str, max_bytes: usize) -> String {
         out.push(safe_ch);
     }
     out
+}
+
+fn is_unsafe_unicode_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 pub fn format_reset_duration(seconds: u64) -> String {
@@ -229,15 +243,17 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
             }
             required.push(model_seg);
             required.push(ctx_seg);
-            if width.is_none_or(|w| w >= 68) {
-                required.push(tokens_seg);
-            }
-            required.push(bar_seg);
 
-            let optional: Vec<String> = [vcs_seg, badge_seg, quota_seg, activity_seg, cost_seg]
-                .into_iter()
-                .flatten()
-                .collect();
+            let mut optional = Vec::with_capacity(7);
+            if width.is_none_or(|w| w >= 68) {
+                optional.push(tokens_seg);
+            }
+            optional.push(bar_seg);
+            optional.extend(
+                [badge_seg, quota_seg, vcs_seg, activity_seg, cost_seg]
+                    .into_iter()
+                    .flatten(),
+            );
 
             join_within_width(&required, &optional, width, color)
         }
@@ -250,18 +266,16 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
                 line1_req.push(c);
             }
             line1_req.push(model_seg);
-            let line1_opt: Vec<String> = [vcs_seg, badge_seg].into_iter().flatten().collect();
+            let line1_opt: Vec<String> = [badge_seg, vcs_seg].into_iter().flatten().collect();
 
-            let mut line2_req = Vec::with_capacity(3);
+            let mut line2_req = Vec::with_capacity(2);
             line2_req.push(ctx_seg);
+            let mut line2_opt = Vec::with_capacity(5);
             if width.is_none_or(|w| w >= 55) {
-                line2_req.push(tokens_seg);
+                line2_opt.push(tokens_seg);
             }
-            line2_req.push(bar_seg);
-            let line2_opt: Vec<String> = [quota_seg, activity_seg, cost_seg]
-                .into_iter()
-                .flatten()
-                .collect();
+            line2_opt.push(bar_seg);
+            line2_opt.extend([quota_seg, activity_seg, cost_seg].into_iter().flatten());
 
             let line1 = join_within_width(&line1_req, &line1_opt, width, color);
             let line2 = join_within_width(&line2_req, &line2_opt, width, color);
@@ -380,11 +394,10 @@ fn format_modes(ag: &AntigravityInfo, color: ColorMode) -> Option<String> {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn format_quota(quota: &QuotaEntry, color: ColorMode) -> Option<String> {
     let (core, ansi) = if let Some(frac) = quota.remaining_fraction {
-        let pct = clamp_percent(frac * 100.0);
-        let pct_int = pct.round() as u64;
-        let c = if pct < 15.0 {
+        let pct_int = clamp_percent(frac * 100.0).round() as u64;
+        let c = if pct_int < 15 {
             FG_RED
-        } else if pct <= 40.0 {
+        } else if pct_int <= 40 {
             FG_YELLOW
         } else {
             FG_GREEN
@@ -392,6 +405,9 @@ fn format_quota(quota: &QuotaEntry, color: ColorMode) -> Option<String> {
         (format!("quota {pct_int}%"), c)
     } else {
         let amount = quota.remaining_amount?;
+        if !amount.is_finite() || !(0.0..=1_000_000_000.0).contains(&amount) {
+            return None;
+        }
         (format!("quota {amount:.0}"), FG_CYAN)
     };
 
@@ -435,7 +451,7 @@ fn format_subagents(sub: SubagentSummary) -> Option<String> {
 }
 
 fn format_cost(cost: &CostInfo, color: ColorMode) -> Option<String> {
-    if cost.total_usd <= 0.0 || !cost.total_usd.is_finite() {
+    if cost.total_usd <= 0.0 || !cost.total_usd.is_finite() || cost.total_usd > 1_000_000.0 {
         return None;
     }
     let prefix = if cost.estimated { "~" } else { "" };
@@ -448,10 +464,10 @@ fn format_cost(cost: &CostInfo, color: ColorMode) -> Option<String> {
 }
 
 fn usage_color(percent: f64) -> &'static str {
-    let p = clamp_percent(percent);
-    if p >= 85.0 {
+    let tenths = displayed_tenths(percent);
+    if tenths >= 850 {
         FG_RED
-    } else if p >= 60.0 {
+    } else if tenths >= 600 {
         FG_YELLOW
     } else {
         FG_GREEN
@@ -595,11 +611,52 @@ mod tests {
 
         assert_eq!("中文模型—Gemini", sanitize_model_text("中文模型—Gemini"));
         assert_eq!("?31m", sanitize_model_text("\u{009b}31m"));
+        assert_eq!("a?b?c", sanitize_model_text("a\u{2028}b\u{202e}c"));
 
         let long_cjk = "模型".repeat(20);
         let truncated = sanitize_model_text(&long_cjk);
         assert!(truncated.len() <= MAX_MODEL_TEXT_BYTES);
         assert!(!truncated.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn rounding_matches_color_thresholds_and_bar_cells() {
+        assert_eq!("60", format_percent(59.96));
+        assert_eq!(FG_YELLOW, usage_color(59.96));
+        assert_eq!("85", format_percent(84.96));
+        assert_eq!(FG_RED, usage_color(84.96));
+        assert_eq!(format_bar(25.0, 18), format_bar(24.96, 18));
+
+        let quota = QuotaEntry {
+            bucket: "gemini".to_string(),
+            remaining_fraction: Some(0.146),
+            remaining_amount: None,
+            reset_in_seconds: None,
+        };
+        let rendered = format_quota(&quota, ColorMode::Always).unwrap();
+        assert!(rendered.contains("quota 15%"));
+        assert!(rendered.starts_with(FG_YELLOW));
+    }
+
+    #[test]
+    fn ultra_narrow_terminal_omits_bar_before_overflowing() {
+        let usage = ContextUsage {
+            product: Product::Antigravity,
+            model: "Gemini 4 Neon (XHigh)".to_string(),
+            used_tokens: 262_000,
+            max_tokens: 1_048_576,
+            percent: 25.0,
+            mode: Mode::Native,
+            antigravity: AntigravityInfo {
+                agent_state: Some("working".to_string()),
+                terminal_width: Some(48),
+                ..AntigravityInfo::default()
+            },
+        };
+        let line = format_context_line(&usage, &Options::default());
+        assert!(line.contains("WORKING"));
+        assert!(line.contains("ctx 25%"));
+        assert!(visible_display_width(&line) <= 48);
     }
 
     #[test]

@@ -145,7 +145,7 @@ pub fn context_usage_from_status_json(
 /// Maximum percentage-point divergence allowed between a candidate token count
 /// and the host's authoritative `used_percentage` before treating the count as
 /// a different metric (such as cumulative multi-turn session totals).
-const PERCENT_MATCH_TOLERANCE: f64 = 2.0;
+const PERCENT_MATCH_TOLERANCE: f64 = 0.6;
 
 fn resolve_native_usage(status: &status::StatusInfo, max_tokens: u64) -> Option<(u64, f64)> {
     let total_present = status.total_input_tokens.is_some() || status.total_output_tokens.is_some();
@@ -226,7 +226,7 @@ fn estimate_tokens_from_percent(percent: f64, max_tokens: u64) -> u64 {
         return 0;
     }
     let clamped = format::clamp_percent(percent);
-    ((clamped * max_tokens as f64) / 100.0).floor() as u64
+    ((clamped * max_tokens as f64) / 100.0).round() as u64
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -497,7 +497,33 @@ mod tests {
         }"#;
         let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
         assert_eq!(Mode::Native, usage.mode);
-        assert_eq!(367_001, usage.used_tokens);
+        assert_eq!(367_002, usage.used_tokens);
         assert!((usage.percent - 35.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn post_compact_zero_percent_does_not_adopt_small_cumulative_totals() {
+        let input = br#"{
+            "product": "antigravity",
+            "model": {"id": "Gemini 4 Neon (XHigh)"},
+            "context_window": {
+                "total_input_tokens": 15000,
+                "total_output_tokens": 0,
+                "context_window_size": 1048576,
+                "used_percentage": 0.0,
+                "current_usage": null
+            }
+        }"#;
+        let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
+        assert_eq!(Mode::Native, usage.mode);
+        assert_eq!(0, usage.used_tokens);
+        assert!((usage.percent - 0.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn percent_token_derivation_avoids_ieee754_floor_off_by_one() {
+        let input = br#"{"model":{"id":"deepseek-v4-pro[1m]"},"context_window":{"used_percentage":14.2,"context_window_size":1000000}}"#;
+        let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
+        assert_eq!(142_000, usage.used_tokens);
     }
 }

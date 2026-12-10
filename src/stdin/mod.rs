@@ -4,7 +4,7 @@ mod unix;
 mod windows;
 
 use crate::status::StatusError;
-use std::io::{IsTerminal, Read};
+use std::io::{ErrorKind, IsTerminal, Read};
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
@@ -149,9 +149,11 @@ pub(crate) fn read_bounded_reader<R: Read>(
 
     while output.len() < max_bytes {
         let read_len = (max_bytes - output.len()).min(chunk.len());
-        let bytes_read = reader
-            .read(&mut chunk[..read_len])
-            .map_err(|_| StatusError::IoError)?;
+        let bytes_read = match reader.read(&mut chunk[..read_len]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(StatusError::IoError),
+        };
         if bytes_read == 0 {
             break;
         }
@@ -209,6 +211,35 @@ mod tests {
     fn framer_stops_at_complete_object_even_with_trailing_bytes() {
         let payload = b"  {\"ok\":true}   ";
         let out = read_bounded_reader(&payload[..], 64).unwrap();
+        assert_eq!(payload, out.as_slice());
+    }
+
+    #[test]
+    fn reader_retries_on_interrupted_error() {
+        struct FlakyReader<'a> {
+            data: &'a [u8],
+            interrupted_once: bool,
+        }
+
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(std::io::Error::new(ErrorKind::Interrupted, "EINTR"));
+                }
+                let n = self.data.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+
+        let payload = br#"{"ok":true}"#;
+        let reader = FlakyReader {
+            data: payload,
+            interrupted_once: false,
+        };
+        let out = read_bounded_reader(reader, 64).unwrap();
         assert_eq!(payload, out.as_slice());
     }
 }

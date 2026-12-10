@@ -163,7 +163,7 @@ fn parse_bar_width(value: &str) -> Result<usize, String> {
 
 fn write_stdout_line(text: &str) -> ExitCode {
     let mut stdout = io::stdout().lock();
-    match writeln!(stdout, "{text}") {
+    match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.kind() == ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,

@@ -46,6 +46,7 @@ pub fn estimate_from_jsonl_reader<R: Read>(reader: R, opts: EstimateOptions) -> 
     let mut buf_reader = BufReader::with_capacity(opts.max_transcript_bytes.min(8192), limited);
     let mut line_buf = Vec::new();
     let mut visible_bytes = 0_u64;
+    let mut first_line = true;
 
     loop {
         line_buf.clear();
@@ -55,7 +56,15 @@ pub fn estimate_from_jsonl_reader<R: Read>(reader: R, opts: EstimateOptions) -> 
         if bytes_read == 0 {
             break;
         }
-        let trimmed = trim_ascii(&line_buf);
+        let slice = if first_line {
+            first_line = false;
+            line_buf
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&line_buf)
+        } else {
+            &line_buf
+        };
+        let trimmed = trim_ascii(slice);
         if trimmed.is_empty() {
             continue;
         }
@@ -377,6 +386,20 @@ not-json
         );
         // "a\nb" is 3 UTF-8 bytes
         assert_eq!(3, estimate);
+    }
+
+    #[test]
+    fn handles_utf8_bom_on_first_line() {
+        let mut lines = vec![0xEF, 0xBB, 0xBF];
+        lines.extend_from_slice(b"{\"content\":\"hello\"}\n{\"content\":\"world\"}\n");
+        let estimate = estimate_from_jsonl_bytes(
+            &lines,
+            EstimateOptions {
+                max_transcript_bytes: 1024,
+                transcript_bytes_per_token: 1,
+            },
+        );
+        assert_eq!(10, estimate);
     }
 
     #[test]
