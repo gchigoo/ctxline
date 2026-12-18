@@ -199,8 +199,60 @@ fn antigravity_multiturn_keeps_percent_and_tokens_consistent() {
     assert!(!line.contains("553.8K"));
 }
 
+fn run_with_stdin_env(
+    args: &[&str],
+    input: &[u8],
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> (i32, String, String) {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn ctxline");
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).expect("write stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait ctxline");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+struct CliTempDirGuard(std::path::PathBuf);
+
+impl CliTempDirGuard {
+    fn new(label: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ctxline-cli-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create isolated temp dir");
+        Self(path)
+    }
+}
+
+impl Drop for CliTempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn speed_flag_reports_tok_per_sec_across_invocations() {
+    let temp = CliTempDirGuard::new("speed");
+    let temp_os = temp.0.as_os_str();
+    let envs = [("TMPDIR", temp_os), ("TEMP", temp_os), ("TMP", temp_os)];
+
     let session = format!("ctxline-cli-speed-{}", std::process::id());
     let first = serde_json::json!({
         "product": "antigravity",
@@ -214,7 +266,8 @@ fn speed_flag_reports_tok_per_sec_across_invocations() {
             "used_percentage": 10.0
         }
     });
-    let (code, first_out, _) = run_with_stdin(&["--speed"], first.to_string().as_bytes());
+    let (code, first_out, _) =
+        run_with_stdin_env(&["--speed"], first.to_string().as_bytes(), &envs);
     assert_eq!(0, code);
     assert!(!first_out.contains("tok/s"));
 
@@ -232,10 +285,30 @@ fn speed_flag_reports_tok_per_sec_across_invocations() {
             "used_percentage": 10.0
         }
     });
-    let (code, second_out, _) = run_with_stdin(&["--speed"], second.to_string().as_bytes());
+    let (code, second_out, _) =
+        run_with_stdin_env(&["--speed"], second.to_string().as_bytes(), &envs);
     assert_eq!(0, code);
     assert!(
         second_out.contains("tok/s"),
         "expected tok/s in output, got: {second_out:?}"
     );
+
+    // Subsequent identical idle invocations must preserve tok/s without rewriting the cache file.
+    let cache_dir = temp.0.join("ctxline-speed");
+    let json_files: Vec<_> = std::fs::read_dir(&cache_dir)
+        .expect("read isolated speed cache dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(1, json_files.len());
+    let before_bytes = std::fs::read(&json_files[0]).expect("read seeded cache");
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let (code, third_out, _) =
+        run_with_stdin_env(&["--speed"], second.to_string().as_bytes(), &envs);
+    assert_eq!(0, code);
+    assert!(third_out.contains("tok/s"));
+    let after_bytes = std::fs::read(&json_files[0]).expect("read cache after idle tick");
+    assert_eq!(before_bytes, after_bytes);
 }
