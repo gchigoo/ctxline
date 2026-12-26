@@ -6,8 +6,8 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReadFile,
@@ -96,18 +96,28 @@ fn read_pipe(handle: HANDLE, max_bytes: usize) -> Result<Vec<u8>, StatusError> {
             )
         };
         if read_ok == 0 {
-            if is_expected_end(last_win32_error()) {
+            let err = last_win32_error();
+            if is_more_data_error(err) {
+                // Message-mode named pipes return FALSE + ERROR_MORE_DATA while still
+                // populating `chunk[..bytes_read]` with valid bytes; process them below
+                // and continue reading the rest of the message.
+            } else if is_expected_end(err) {
                 break;
+            } else {
+                return Err(StatusError::IoError);
             }
-            return Err(StatusError::IoError);
         }
         if bytes_read == 0 {
             break;
         }
 
         let slice = &chunk[..bytes_read as usize];
+        if let Some(consumed) = framer.feed_offset(slice) {
+            output.extend_from_slice(&slice[..consumed]);
+            break;
+        }
         output.extend_from_slice(slice);
-        if framer.feed(slice) || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break;
         }
     }
@@ -146,6 +156,10 @@ fn is_expected_end(err: u32) -> bool {
     )
 }
 
+fn is_more_data_error(err: u32) -> bool {
+    err == ERROR_MORE_DATA
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +194,12 @@ mod tests {
         assert!(is_expected_end(ERROR_NO_DATA));
         assert!(is_expected_end(ERROR_PIPE_NOT_CONNECTED));
         assert!(!is_expected_end(0));
+    }
+
+    #[test]
+    fn more_data_error_is_not_treated_as_pipe_end() {
+        assert!(is_more_data_error(ERROR_MORE_DATA));
+        assert!(!is_more_data_error(ERROR_BROKEN_PIPE));
+        assert!(!is_more_data_error(0));
     }
 }

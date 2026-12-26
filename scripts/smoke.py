@@ -208,9 +208,9 @@ def main() -> None:
     parser.add_argument("binary", type=Path, help="Path to ctxline binary")
     args = parser.parse_args()
 
+    binary = args.binary.resolve()
     with tempfile.TemporaryDirectory() as workspace:
         scratch = Path(workspace)
-        binary = args.binary
         if not binary.exists():
             raise RuntimeError(f"Binary not found: {binary}")
 

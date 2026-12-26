@@ -339,11 +339,64 @@ fn parse_antigravity_fields(
     }
 }
 
+const QUOTA_FAMILIES: [&str; 4] = ["gemini", "claude", "deepseek", "gpt"];
+const QUOTA_TIERS: [&str; 10] = [
+    "flash", "pro", "opus", "sonnet", "haiku", "argon", "neon", "hydrogen", "carbon", "helium",
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ModelQuotaHints {
+    families: u16,
+    tiers: u16,
+}
+
+impl ModelQuotaHints {
+    fn from_model(model_id: Option<&str>, model_display: Option<&str>) -> Self {
+        let id_lower = model_id.map(str::to_ascii_lowercase);
+        let display_lower = match (model_display, model_id) {
+            (Some(display), Some(id)) if display == id => None,
+            (Some(display), _) => Some(display.to_ascii_lowercase()),
+            (None, _) => None,
+        };
+        let mut hints = Self::default();
+        for text in [id_lower.as_deref(), display_lower.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if text.trim().is_empty() {
+                continue;
+            }
+            for (index, keyword) in QUOTA_FAMILIES.iter().enumerate() {
+                if text.contains(keyword) {
+                    hints.families |= 1_u16 << index;
+                }
+            }
+            for (index, keyword) in QUOTA_TIERS.iter().enumerate() {
+                if text.contains(keyword) {
+                    hints.tiers |= 1_u16 << index;
+                }
+            }
+        }
+        hints
+    }
+
+    fn matches(self, bucket_lower: &str) -> (bool, bool) {
+        let family_hit = QUOTA_FAMILIES.iter().enumerate().any(|(index, keyword)| {
+            self.families & (1_u16 << index) != 0 && bucket_lower.contains(keyword)
+        });
+        let tier_hit = QUOTA_TIERS.iter().enumerate().any(|(index, keyword)| {
+            self.tiers & (1_u16 << index) != 0 && bucket_lower.contains(keyword)
+        });
+        (family_hit, tier_hit)
+    }
+}
+
 fn select_primary_quota(
     quota_map: &Map<String, Value>,
     model_id: Option<&str>,
     model_display: Option<&str>,
 ) -> Option<QuotaEntry> {
+    let hints = ModelQuotaHints::from_model(model_id, model_display);
     let mut candidates = Vec::new();
     for (bucket, raw) in quota_map {
         let Some(entry) = raw.as_object() else {
@@ -370,7 +423,8 @@ fn select_primary_quota(
         let reset_in_seconds = entry
             .get("reset_in_seconds")
             .and_then(number_to_u64_rounded);
-        let score = quota_bucket_affinity(bucket, model_id, model_display);
+        let bucket_lower = bucket.to_ascii_lowercase();
+        let score = quota_bucket_affinity(&bucket_lower, hints);
         candidates.push((
             score,
             QuotaEntry {
@@ -384,7 +438,7 @@ fn select_primary_quota(
 
     let max_score = candidates.iter().map(|(score, _)| *score).max()?;
     let mut best_fraction: Option<QuotaEntry> = None;
-    let mut first_amount: Option<QuotaEntry> = None;
+    let mut best_amount: Option<QuotaEntry> = None;
 
     for (score, entry) in candidates {
         if score != max_score {
@@ -398,43 +452,34 @@ fn select_primary_quota(
             if replace {
                 best_fraction = Some(entry);
             }
-        } else if first_amount.is_none() {
-            first_amount = Some(entry);
+        } else if let Some(amount) = entry.remaining_amount {
+            let replace = match &best_amount {
+                None => true,
+                Some(current) => {
+                    current
+                        .remaining_amount
+                        .is_some_and(|c| match amount.total_cmp(&c) {
+                            std::cmp::Ordering::Less => true,
+                            std::cmp::Ordering::Equal => entry.bucket < current.bucket,
+                            std::cmp::Ordering::Greater => false,
+                        })
+                }
+            };
+            if replace {
+                best_amount = Some(entry);
+            }
         }
     }
 
-    best_fraction.or(first_amount)
+    best_fraction.or(best_amount)
 }
 
-fn quota_bucket_affinity(bucket: &str, model_id: Option<&str>, model_display: Option<&str>) -> u8 {
-    let bucket_lower = bucket.to_ascii_lowercase();
-    let mut combined_model = String::new();
-    if let Some(id) = model_id {
-        combined_model.push_str(&id.to_ascii_lowercase());
-        combined_model.push(' ');
-    }
-    if let Some(display) = model_display {
-        combined_model.push_str(&display.to_ascii_lowercase());
-    }
-    if combined_model.trim().is_empty() {
-        return 0;
-    }
-
-    let families = ["gemini", "claude", "deepseek", "gpt"];
-    let tiers = [
-        "flash", "pro", "opus", "sonnet", "haiku", "argon", "neon", "hydrogen",
-    ];
-
-    let family_hit = families
-        .iter()
-        .any(|kw| combined_model.contains(kw) && bucket_lower.contains(kw));
-    let tier_hit = tiers
-        .iter()
-        .any(|kw| combined_model.contains(kw) && bucket_lower.contains(kw));
-
+fn quota_bucket_affinity(bucket_lower: &str, hints: ModelQuotaHints) -> u8 {
+    let (family_hit, tier_hit) = hints.matches(bucket_lower);
     match (family_hit, tier_hit) {
-        (true, true) => 2,
-        (true, false) | (false, true) => 1,
+        (true, true) => 3,
+        (true, false) => 2,
+        (false, true) => 1,
         (false, false) => 0,
     }
 }
@@ -675,5 +720,67 @@ mod tests {
         assert!((quota.remaining_fraction.unwrap() - 0.85).abs() < 0.0001);
         assert_eq!(Some(7_200), quota.reset_in_seconds);
         assert!(status.antigravity.cost.is_none());
+    }
+
+    #[test]
+    fn quota_ranks_family_match_above_tier_only_match() {
+        let raw = br#"{
+            "product": "antigravity",
+            "model": {"id": "gemini-pro"},
+            "quota": {
+                "gemini-weekly": {"remaining_fraction": 0.90},
+                "deepseek-pro": {"remaining_fraction": 0.01}
+            }
+        }"#;
+        let status = parse_status_input(raw).unwrap();
+        let quota = status.antigravity.quota.as_ref().unwrap();
+        assert_eq!("gemini-weekly", quota.bucket);
+        assert!((quota.remaining_fraction.unwrap() - 0.90).abs() < 0.0001);
+    }
+
+    #[test]
+    fn quota_amount_only_selects_lowest_remaining_amount() {
+        let raw = br#"{
+            "product": "antigravity",
+            "model": {"id": "unknown-model"},
+            "quota": {
+                "a-bucket": {"remaining_amount": 900},
+                "b-bucket": {"remaining_amount": 1}
+            }
+        }"#;
+        let status = parse_status_input(raw).unwrap();
+        let quota = status.antigravity.quota.as_ref().unwrap();
+        assert_eq!("b-bucket", quota.bucket);
+        assert_eq!(Some(1.0), quota.remaining_amount);
+    }
+
+    #[test]
+    fn quota_selection_scales_with_large_model_id_and_many_buckets() {
+        let filler = "x".repeat(64 * 1024);
+        let mut quota = Map::new();
+        for index in 0..500 {
+            quota.insert(
+                format!("bucket-{index:03}"),
+                serde_json::json!({"remaining_fraction": 0.01}),
+            );
+        }
+        quota.insert(
+            "gemini-weekly".to_string(),
+            serde_json::json!({"remaining_fraction": 0.90}),
+        );
+        let payload = serde_json::json!({
+            "product": "antigravity",
+            "model": {"id": format!("gemini-pro-{filler}")},
+            "quota": Value::Object(quota),
+        });
+        let started = std::time::Instant::now();
+        let status = parse_status_input(payload.to_string().as_bytes()).unwrap();
+        let elapsed = started.elapsed();
+        let quota = status.antigravity.quota.as_ref().unwrap();
+        assert_eq!("gemini-weekly", quota.bucket);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "quota selection took too long: {elapsed:?}"
+        );
     }
 }

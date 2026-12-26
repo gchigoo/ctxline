@@ -51,9 +51,20 @@ impl JsonFramer {
     /// Feeds newly read bytes into the state machine and returns `true` once
     /// a complete top-level JSON value has been seen.
     pub fn feed(&mut self, chunk: &[u8]) -> bool {
-        for &byte in chunk {
+        self.feed_offset(chunk).is_some()
+    }
+
+    /// Feeds newly read bytes into the state machine and returns the number of
+    /// bytes from `chunk` that belong to the completed top-level value once a
+    /// complete JSON value has been seen.
+    pub fn feed_offset(&mut self, chunk: &[u8]) -> Option<usize> {
+        if self.is_complete() {
+            return Some(0);
+        }
+        for (index, &byte) in chunk.iter().enumerate() {
+            let consumed = index + 1;
             match &mut self.state {
-                FramerState::Done => return true,
+                FramerState::Done => return Some(consumed),
                 FramerState::Start { bom_pos } => {
                     if *bom_pos < UTF8_BOM.len() && byte == UTF8_BOM[*bom_pos] {
                         *bom_pos += 1;
@@ -62,7 +73,7 @@ impl JsonFramer {
                     if *bom_pos > 0 && *bom_pos < UTF8_BOM.len() {
                         // Partial invalid BOM prefix; let JSON parser fail immediately.
                         self.state = FramerState::Done;
-                        return true;
+                        return Some(consumed);
                     }
                     // Once we pass any BOM check, stop matching BOM bytes.
                     *bom_pos = UTF8_BOM.len();
@@ -90,7 +101,7 @@ impl JsonFramer {
                         }
                         _ => {
                             self.state = FramerState::Done;
-                            return true;
+                            return Some(consumed);
                         }
                     }
                 }
@@ -117,13 +128,13 @@ impl JsonFramer {
                         *depth -= 1;
                         if *depth == 0 {
                             self.state = FramerState::Done;
-                            return true;
+                            return Some(consumed);
                         }
                     }
                 }
             }
         }
-        self.is_complete()
+        None
     }
 }
 
@@ -132,11 +143,26 @@ pub fn is_complete_top_level_json_value(data: &[u8]) -> bool {
     framer.feed(data)
 }
 
+/// Reads a bounded JSON payload directly from the OS standard input handle.
+///
+/// Callers that already buffered bytes via `std::io::stdin().lock()` should use
+/// [`read_bounded_from_reader`] instead.
 pub fn read_bounded_from_stdin(max_bytes: usize) -> Result<Vec<u8>, StatusError> {
     if max_bytes == 0 || std::io::stdin().is_terminal() {
         return Ok(Vec::new());
     }
     read_bounded_from_stdin_platform(max_bytes)
+}
+
+/// Reads a bounded JSON payload from an arbitrary reader.
+pub fn read_bounded_from_reader<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StatusError> {
+    if max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    read_bounded_reader(reader, max_bytes)
 }
 
 pub(crate) fn read_bounded_reader<R: Read>(
@@ -158,10 +184,11 @@ pub(crate) fn read_bounded_reader<R: Read>(
             break;
         }
         let slice = &chunk[..bytes_read];
-        output.extend_from_slice(slice);
-        if framer.feed(slice) {
+        if let Some(consumed) = framer.feed_offset(slice) {
+            output.extend_from_slice(&slice[..consumed]);
             break;
         }
+        output.extend_from_slice(slice);
     }
 
     if output.len() >= max_bytes && !framer.is_complete() {
@@ -211,7 +238,15 @@ mod tests {
     fn framer_stops_at_complete_object_even_with_trailing_bytes() {
         let payload = b"  {\"ok\":true}   ";
         let out = read_bounded_reader(&payload[..], 64).unwrap();
-        assert_eq!(payload, out.as_slice());
+        assert_eq!(b"  {\"ok\":true}".as_slice(), out.as_slice());
+    }
+
+    #[test]
+    fn framer_trims_concatenated_json_objects_after_first_completion() {
+        let payload = b"{\"model\":{\"id\":\"a\"},\"context_window\":{\"used_percentage\":10,\"context_window_size\":100000}}\n{\"second\":2}\n";
+        let expected = b"{\"model\":{\"id\":\"a\"},\"context_window\":{\"used_percentage\":10,\"context_window_size\":100000}}";
+        let out = read_bounded_reader(&payload[..], 1024).unwrap();
+        assert_eq!(expected.as_slice(), out.as_slice());
     }
 
     #[test]

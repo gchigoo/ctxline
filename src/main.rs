@@ -27,6 +27,7 @@ Examples:\n\
   ctxline --help\n\
   ctxline --version";
 
+#[derive(Debug)]
 enum CliAction {
     Run(Options),
     PrintAndExit(String),
@@ -113,7 +114,12 @@ fn parse_args(args: &[OsString], no_color_env: bool) -> Result<CliAction, String
                 options.speed_window_secs =
                     Some(parse_speed_window(&arg["--speed-window=".len()..])?);
             }
-            other => return Err(format!("unknown argument: {other}")),
+            other => {
+                return Err(format!(
+                    "unknown argument: {}",
+                    sanitize_cli_arg_for_error(other)
+                ));
+            }
         }
         index += 1;
     }
@@ -132,13 +138,45 @@ fn next_arg_value<'a>(args: &'a [OsString], index: usize, flag: &str) -> Result<
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+const MAX_CLI_ARG_ERROR_CHARS: usize = 64;
+
+fn sanitize_cli_arg_for_error(raw: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in raw.chars().enumerate() {
+        if index >= MAX_CLI_ARG_ERROR_CHARS {
+            out.push('…');
+            break;
+        }
+        out.push(if ch.is_control() || is_unsafe_cli_format_char(ch) {
+            '?'
+        } else {
+            ch
+        });
+    }
+    out
+}
+
+fn is_unsafe_cli_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn parse_render_mode(value: &str) -> Result<RenderMode, String> {
     match value {
         "auto" => Ok(RenderMode::Auto),
         "compact" => Ok(RenderMode::Compact),
         "antigravity" => Ok(RenderMode::Antigravity),
         other => Err(format!(
-            "invalid mode '{other}' (expected: auto, compact, antigravity)"
+            "invalid mode '{}' (expected: auto, compact, antigravity)",
+            sanitize_cli_arg_for_error(other)
         )),
     }
 }
@@ -148,7 +186,8 @@ fn parse_layout_mode(value: &str) -> Result<LayoutMode, String> {
         "single" => Ok(LayoutMode::Single),
         "two-line" => Ok(LayoutMode::TwoLine),
         other => Err(format!(
-            "invalid layout '{other}' (expected: single, two-line)"
+            "invalid layout '{}' (expected: single, two-line)",
+            sanitize_cli_arg_for_error(other)
         )),
     }
 }
@@ -158,15 +197,19 @@ fn parse_color_mode(value: &str) -> Result<ColorMode, String> {
         "always" => Ok(ColorMode::Always),
         "never" => Ok(ColorMode::Never),
         other => Err(format!(
-            "invalid color mode '{other}' (expected: always, never)"
+            "invalid color mode '{}' (expected: always, never)",
+            sanitize_cli_arg_for_error(other)
         )),
     }
 }
 
 fn parse_bar_width(value: &str) -> Result<usize, String> {
-    let parsed: usize = value
-        .parse()
-        .map_err(|_| format!("invalid bar width '{value}' (expected integer 4..=64)"))?;
+    let parsed: usize = value.parse().map_err(|_| {
+        format!(
+            "invalid bar width '{}' (expected integer 4..=64)",
+            sanitize_cli_arg_for_error(value)
+        )
+    })?;
     if !(4..=64).contains(&parsed) {
         return Err(format!(
             "bar width {parsed} out of range (expected integer 4..=64)"
@@ -176,9 +219,12 @@ fn parse_bar_width(value: &str) -> Result<usize, String> {
 }
 
 fn parse_speed_window(value: &str) -> Result<u64, String> {
-    let parsed: u64 = value
-        .parse()
-        .map_err(|_| format!("invalid speed window '{value}' (expected integer 5..=3600)"))?;
+    let parsed: u64 = value.parse().map_err(|_| {
+        format!(
+            "invalid speed window '{}' (expected integer 5..=3600)",
+            sanitize_cli_arg_for_error(value)
+        )
+    })?;
     if !(5..=3_600).contains(&parsed) {
         return Err(format!(
             "speed window {parsed} out of range (expected integer 5..=3600)"
@@ -307,6 +353,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_argument_error_messages_sanitize_control_and_bidi_characters() {
+        let err = parse_args(&os(&["--mode", "\x1b[31m\n\u{202e}bad"]), false).unwrap_err();
+        assert!(!err.contains('\x1b'), "error contained raw ESC: {err:?}");
+        assert!(!err.contains('\n'), "error contained raw newline: {err:?}");
+        assert!(
+            !err.contains('\r'),
+            "error contained raw carriage return: {err:?}"
+        );
+        assert!(
+            !err.contains('\u{202e}'),
+            "error contained raw BiDi control: {err:?}"
+        );
+        assert!(err.contains("invalid mode"));
+
+        let unknown = parse_args(&os(&["--\x1b[31m\n"]), false).unwrap_err();
+        assert!(!unknown.contains('\x1b'));
+        assert!(!unknown.contains('\n'));
+
+        let bounded = parse_args(&os(&["--mode", &"a".repeat(200)]), false).unwrap_err();
+        assert!(
+            bounded.chars().count() < 150,
+            "error not bounded: {bounded:?}"
+        );
+    }
+
+    #[test]
     fn benign_stdout_pipe_errors_succeed_silently() {
         let mut broken = FailingWriter {
             make_err: || io::Error::new(ErrorKind::BrokenPipe, "pipe closed"),
@@ -314,7 +386,7 @@ mod tests {
         let mut reported = String::new();
         let code = write_stdout_line_with(&mut broken, "hello", |msg| reported.push_str(msg));
         assert_eq!(ExitCode::SUCCESS, code);
-        assert!(reported.is_empty());
+        assert_eq!(reported, "");
 
         #[cfg(windows)]
         {

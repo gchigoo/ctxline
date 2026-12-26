@@ -192,19 +192,6 @@ fn resolve_native_usage(status: &status::StatusInfo, max_tokens: u64) -> Option<
         .and_then(status::CurrentUsage::total_tokens)
         .filter(|&sum| sum <= max_tokens);
 
-    // Preserve Claude Code hardening: when cumulative `total_*_tokens` exceed
-    // `max_tokens` without a valid `current_usage`, do not let `used_percentage`
-    // mask the invalid sum. In Antigravity CLI, `total_*_tokens` are explicitly
-    // cumulative across turns and can legitimately exceed `max_tokens` while
-    // `used_percentage` still reflects live context occupancy.
-    if status.product != Product::Antigravity
-        && total_present
-        && total_sum.is_none()
-        && current_in.is_none()
-    {
-        return None;
-    }
-
     if let Some(percent) = status.used_percentage {
         let mut best: Option<(u64, f64)> = None;
         for candidate in [current_in, current_all, total_sum].into_iter().flatten() {
@@ -264,18 +251,54 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(unix)]
+    fn create_exclusive_temp_file(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+
+    #[cfg(not(unix))]
+    fn create_exclusive_temp_file(path: &Path) -> std::io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+
     struct TempFileGuard(PathBuf);
 
     impl TempFileGuard {
         fn new(label: &str, content: &str) -> Self {
+            use std::io::Write;
             static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "ctxline-lib-{label}-{}-{seq}.jsonl",
-                std::process::id()
-            ));
-            fs::write(&path, content).unwrap();
-            Self(path)
+            let mut attempts = 0_u32;
+            loop {
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos());
+                let path = std::env::temp_dir().join(format!(
+                    "ctxline-lib-{label}-{}-{seq}-{nanos}-{attempts}.jsonl",
+                    std::process::id()
+                ));
+                match create_exclusive_temp_file(&path) {
+                    Ok(mut file) => {
+                        file.write_all(content.as_bytes()).unwrap();
+                        file.flush().unwrap();
+                        return Self(path);
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::AlreadyExists && attempts < 100 =>
+                    {
+                        attempts += 1;
+                    }
+                    Err(err) => panic!("failed to create temp file: {err}"),
+                }
+            }
         }
     }
 
@@ -398,12 +421,31 @@ mod tests {
     }
 
     #[test]
-    fn valid_percentage_does_not_mask_invalid_native_token_sum() {
-        let input = br#"{"model":{"id":"deepseek-v4-flash"},"context_window":{"used_percentage":1.0,"total_input_tokens":1000,"total_output_tokens":1,"context_window_size":1000}}"#;
+    fn overflowing_native_token_sum_is_not_masked_by_valid_percentage() {
+        let input = br#"{"model":{"id":"deepseek-v4-flash"},"context_window":{"used_percentage":1.0,"total_input_tokens":10000000000000000000,"total_output_tokens":10000000000000000000,"context_window_size":1000}}"#;
         let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
         assert_eq!(Mode::Fallback, usage.mode);
         assert_eq!(0, usage.used_tokens);
         assert_eq!(1_000, usage.max_tokens);
+    }
+
+    #[test]
+    fn claude_code_cumulative_totals_past_window_reconcile_with_used_percentage() {
+        let input = br#"{
+            "model": {"id": "claude-sonnet-4"},
+            "context_window": {
+                "context_window_size": 200000,
+                "used_percentage": 42.5,
+                "total_input_tokens": 500000,
+                "total_output_tokens": 25000,
+                "current_usage": null
+            }
+        }"#;
+        let usage = context_usage_from_status_json(input, &Options::default()).unwrap();
+        assert_eq!(Mode::Native, usage.mode);
+        assert_eq!(200_000, usage.max_tokens);
+        assert_eq!(85_000, usage.used_tokens);
+        assert!((usage.percent - 42.5).abs() < 0.0001);
     }
 
     #[test]

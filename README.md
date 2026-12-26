@@ -61,18 +61,35 @@ shasum -a 256 -c ctxline-<version>-macos-aarch64.tar.gz.sha256
 Get-FileHash -Algorithm SHA256 ctxline-<version>-windows-x86_64.zip
 ```
 
+### macOS install notes
+
+- Browser-downloaded GitHub Release binaries carry a Gatekeeper quarantine attribute; remove it once after downloading:
+
+  ```sh
+  xattr -d com.apple.quarantine /path/to/ctxline
+  ```
+
+- You can place `ctxline` at `/usr/local/bin/ctxline` or `~/.local/bin/ctxline` (make sure `~/.local/bin` is on your `PATH`), and reference whichever path you chose in the configuration snippets below.
+- When upgrading an already-running binary on macOS Apple Silicon, install to a temporary path and swap it atomically instead of overwriting in place:
+
+  ```sh
+  install -m 755 ctxline ~/.local/bin/ctxline.new && mv -f ~/.local/bin/ctxline.new ~/.local/bin/ctxline
+  ```
+
 ## Google Antigravity CLI (`agy`) configuration
 
 Antigravity CLI natively supports custom status-line commands via `/statusline` or `~/.gemini/antigravity-cli/settings.json`.
 
 ### Quick setup inside `agy`
 
-- **macOS**: `/statusline /usr/local/bin/ctxline --color` (add `--speed` to show `tok/s`)
+- **macOS**: `/statusline /usr/local/bin/ctxline --color` (or `/statusline ~/.local/bin/ctxline --color`; add `--speed` to show `tok/s`)
 - **Windows 11**: `/statusline C:\Tools\ctxline\ctxline.exe --color` (add `--speed` to show `tok/s`)
 
 ### Or edit `~/.gemini/antigravity-cli/settings.json`
 
 #### macOS
+
+Use `/usr/local/bin/ctxline` or replace it with `~/.local/bin/ctxline` if you installed there.
 
 ```json
 {
@@ -103,6 +120,8 @@ Use `--layout two-line` for a two-line HUD (state/model/branch/mode on line 1, c
 Add a `statusLine` command in `~/.claude/settings.json`. Works seamlessly with both standard Claude Code accounts and custom API keys / third-party providers (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`), because `ctxline` relies purely on the session payload piped to `stdin` rather than Anthropic OAuth usage APIs.
 
 ### macOS
+
+Use `/usr/local/bin/ctxline` or replace it with `~/.local/bin/ctxline` if you installed there.
 
 ```json
 {
@@ -148,10 +167,11 @@ Options:
 ### Optional `--speed` throughput meter
 
 - Disabled by default so `ctxline` performs **zero disk writes** unless you opt in.
-- When enabled with `--speed`, stores a tiny per-session sample file in the OS temp directory (`ctxline-speed`, auto-pruned after 24h) — still **100% offline** with zero network calls or credential access.
+- When enabled with `--speed`, stores a tiny per-user per-session sample file in the OS temp directory (`ctxline-speed-<uid>` on macOS/Linux, `ctxline-speed` on Windows, auto-pruned after 24h) — still **100% offline** with zero network calls or credential access.
 - On **Antigravity CLI**, default `--speed` tracks active generation states (`working` / `thinking`) and excludes `idle`, `tool_use`, `reviewing`, and confirmation wait time.
 - On **Claude Code** (or when `--speed-window <SECS>` is passed), computes rolling-window output throughput while trimming leading idle time before each burst.
 - Because `ctxline` reads only `stdin` snapshots (not raw SSE streams), `--speed` measures effective output throughput (which may include TTFT / thinking time when the host updates `total_output_tokens` at turn end).
+- Stale cache pruning is opportunistic: cleanup is triggered when new sessions initialize, and stale session state expires after 24h on load.
 
 ## Runtime behavior
 

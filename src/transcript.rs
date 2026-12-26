@@ -4,6 +4,8 @@ use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EstimateOptions {
@@ -79,33 +81,210 @@ pub fn estimate_from_jsonl_reader<R: Read>(reader: R, opts: EstimateOptions) -> 
     visible_bytes.div_ceil(opts.transcript_bytes_per_token as u64)
 }
 
+/// Windows reserved DOS device names (before any extension).
+#[cfg(any(windows, test))]
+fn is_reserved_dos_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Platform-independent validation for Windows transcript paths.
+///
+/// Rejects empty paths, UNC network paths, Win32/NT device namespace paths, and
+/// Windows reserved DOS device names (including names with extensions).
+#[cfg(any(windows, test))]
+fn is_unsafe_windows_transcript_path(raw: &str) -> bool {
+    const UNSAFE_PREFIXES: [&str; 7] = [r"\\", r"//", r"\??\", r"\\?\", r"\\.\", r"//?/", r"//./"];
+    if raw.is_empty() {
+        return true;
+    }
+    if UNSAFE_PREFIXES.iter().any(|prefix| raw.starts_with(prefix)) {
+        return true;
+    }
+    let final_component = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = final_component
+        .split('.')
+        .next()
+        .unwrap_or(final_component)
+        .trim_end_matches([' ', '.']);
+    !stem.is_empty() && is_reserved_dos_device_name(stem)
+}
+
 #[cfg(unix)]
-fn open_regular_file(path: &Path) -> Option<File> {
+const TRANSCRIPT_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Non-blocking transcript reader with a bounded read deadline.
+///
+/// Leaves `O_NONBLOCK` set on the underlying descriptor so reads on
+/// regular-file-like streams (such as Linux `tracefs/trace_pipe`) never block
+/// indefinitely.
+#[cfg(unix)]
+struct UnixDeadlineReader {
+    inner: File,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl UnixDeadlineReader {
+    fn new(file: File, timeout: Duration) -> Self {
+        let start = Instant::now();
+        let deadline = start.checked_add(timeout).unwrap_or(start);
+        Self {
+            inner: file,
+            deadline,
+        }
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        let now = Instant::now();
+        (now < self.deadline).then(|| self.deadline.saturating_duration_since(now))
+    }
+}
+
+#[cfg(unix)]
+fn read_with_deadline(file: File, timeout: Duration) -> UnixDeadlineReader {
+    UnixDeadlineReader::new(file, timeout)
+}
+
+#[cfg(unix)]
+fn poll_timeout_ms(remaining: Duration) -> libc::c_int {
+    let millis = remaining.as_millis();
+    let extra = u128::from(remaining.subsec_nanos() % 1_000_000 != 0);
+    let rounded = millis.saturating_add(extra);
+    let capped = rounded.min(u128::try_from(libc::c_int::MAX).unwrap_or(u128::MAX));
+    libc::c_int::try_from(capped)
+        .unwrap_or(libc::c_int::MAX)
+        .max(1)
+}
+
+#[cfg(unix)]
+impl Read for UnixDeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        use std::os::unix::io::AsRawFd;
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let Some(remaining) = self.remaining() else {
+                return Ok(0);
+            };
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let timeout_ms = poll_timeout_ms(remaining);
+                    let mut pfd = libc::pollfd {
+                        fd: self.inner.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` is a valid pollfd entry for the duration of the call.
+                    let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+                    if rc < 0 {
+                        let poll_err = std::io::Error::last_os_error();
+                        if poll_err.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(poll_err);
+                    }
+                    if rc == 0 {
+                        return Ok(0);
+                    }
+                    if pfd.revents & libc::POLLNVAL != 0 {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "invalid transcript file descriptor",
+                        ));
+                    }
+                    if pfd.revents & libc::POLLERR != 0 {
+                        return Err(std::io::Error::other("transcript poll error"));
+                    }
+                    // Ready (or EINTR on the previous iteration): retry while time remains.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_file(path: &Path) -> Option<UnixDeadlineReader> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    Some(file)
+    // Keep O_NONBLOCK set; reads are bounded by `UnixDeadlineReader`'s deadline.
+    Some(read_with_deadline(file, TRANSCRIPT_READ_TIMEOUT))
 }
 
 #[cfg(not(unix))]
 fn open_regular_file(path: &Path) -> Option<File> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() {
-        return None;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        if path.to_str().is_none_or(is_unsafe_windows_transcript_path) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        let file_meta = file.metadata().ok()?;
+        if !file_meta.is_file() || (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return None;
+        }
+        Some(file)
     }
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    #[cfg(not(windows))]
+    {
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let file = File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        Some(file)
     }
-    Some(file)
 }
 
 fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
@@ -296,22 +475,41 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TempDirGuard(PathBuf);
+    struct TempDirGuard(PathBuf, bool);
 
     impl TempDirGuard {
         fn new(label: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("ctxline-test-{label}-{}-{seq}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            for _ in 0..64 {
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.subsec_nanos());
+                let path = std::env::temp_dir().join(format!(
+                    "ctxline-test-{label}-{}-{seq}-{nanos}",
+                    std::process::id()
+                ));
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&path) {
+                    Ok(()) => return Self(path, true),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => panic!("failed to create temp dir: {err}"),
+                }
+            }
+            panic!("exhausted temp dir creation attempts");
         }
     }
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if self.1 {
+                let _ = fs::remove_dir_all(&self.0);
+            }
         }
     }
 
@@ -413,5 +611,80 @@ not-json
             },
         );
         assert_eq!(0, estimate);
+    }
+
+    #[test]
+    fn rejects_unsafe_windows_transcript_paths() {
+        for raw in [
+            "",
+            r"\\server\share\t.jsonl",
+            r"//server/share/t.jsonl",
+            r"\\.\pipe\x",
+            r"\\?\UNC\a\b",
+            r"\??\C:\x",
+            r"\\?\C:\Users\me\t.jsonl",
+            r"//./pipe/foo",
+            r"//?/UNC/a/b",
+            "CON",
+            "NUL",
+            "com1.jsonl",
+            r"C:\dir\prn.txt",
+            r"C:\dir\LPT9.log",
+            "CON .txt",
+        ] {
+            assert!(
+                is_unsafe_windows_transcript_path(raw),
+                "expected unsafe: {raw:?}"
+            );
+        }
+        for raw in [
+            r"C:\Users\me\transcript.jsonl",
+            r"D:\work\session-1.jsonl",
+            "relative/path/transcript.jsonl",
+            "console.txt",
+            "null.json",
+            "auxiliary.jsonl",
+        ] {
+            assert!(
+                !is_unsafe_windows_transcript_path(raw),
+                "expected safe: {raw:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_nonblocking_stream_read_returns_eof_within_deadline() {
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid array of two descriptors.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(0, rc);
+        // SAFETY: `pipe` initialized both descriptors; ownership moves into `OwnedFd`.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `pipe` initialized both descriptors; ownership moves into `OwnedFd`.
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // SAFETY: `read_fd` is a live descriptor.
+        let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // SAFETY: `read_fd` is a live descriptor.
+        let rc =
+            unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert_eq!(0, rc);
+
+        let mut reader = read_with_deadline(File::from(read_fd), Duration::from_millis(50));
+        let start = Instant::now();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(0, out.len());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "deadline read took too long: {elapsed:?}"
+        );
+        // Keep the simulated producer open until after the read so only the deadline ends it.
+        drop(write_fd);
     }
 }

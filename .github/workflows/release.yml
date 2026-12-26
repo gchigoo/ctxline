@@ -98,7 +98,7 @@ jobs:
             mkdir -p "$stage"
             cp "target/$target/release/ctxline" "$stage/"
             cp LICENSE README.md "$stage/"
-            (cd dist && tar -czf "$name.tar.gz" "$name")
+            (cd dist && COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name")
             rm -rf "$stage"
           }
 
@@ -124,27 +124,35 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if ($env:GITHUB_REF_NAME -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
             throw "release tags must look like vMAJOR.MINOR.PATCH"
           }
           $tagVersion = $env:GITHUB_REF_NAME.Substring(1)
           $pkgId = (cargo pkgid).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $pkgVersion = ($pkgId -split '[@#]')[-1]
           if ($tagVersion -ne $pkgVersion) {
             throw "tag version ($tagVersion) does not match Cargo.toml version ($pkgVersion)"
           }
           cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package Windows asset
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:GITHUB_REF_NAME.Substring(1)
           $name = "ctxline-$version-windows-x86_64"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/smoke.py .\target\x86_64-pc-windows-msvc\release\ctxline.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $stage = Join-Path dist $name
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item .\target\x86_64-pc-windows-msvc\release\ctxline.exe $stage

@@ -14,7 +14,6 @@ const FG_YELLOW: &str = "\x1b[93m";
 const FG_BLUE: &str = "\x1b[94m";
 const FG_MAGENTA: &str = "\x1b[95m";
 const FG_CYAN: &str = "\x1b[96m";
-const FG_WHITE: &str = "\x1b[97m";
 const FG_GRAY: &str = "\x1b[90m";
 
 pub fn format_context_line(usage: &ContextUsage, options: &Options) -> String {
@@ -148,7 +147,7 @@ fn format_compact_status_line(
 
     let pct_color = usage_color(percent);
     let base = format!(
-        "{FG_WHITE}{BOLD}{model_text}{RESET}{SEP_COLOR}ctx {pct_color}{pct_text}%{RESET}{SEP_COLOR}{used_text}/{max_text}{SEP_COLOR}{pct_color}{bar_text}{RESET}"
+        "{BOLD}{model_text}{RESET}{SEP_COLOR}ctx {pct_color}{pct_text}%{RESET}{SEP_COLOR}{used_text}/{max_text}{SEP_COLOR}{pct_color}{bar_text}{RESET}"
     );
     match speed_seg {
         Some(speed) => format!("{base}{SEP_COLOR}{speed}"),
@@ -162,6 +161,7 @@ pub fn sanitize_model_text(model: &str) -> String {
 
 fn sanitize_utf8_text(input: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_bytes));
+    let mut truncated = false;
     for ch in input.chars() {
         let safe_ch = if ch.is_control() || is_unsafe_unicode_format(ch) {
             '?'
@@ -170,9 +170,18 @@ fn sanitize_utf8_text(input: &str, max_bytes: usize) -> String {
         };
         let needed = safe_ch.len_utf8();
         if out.len() + needed > max_bytes {
+            truncated = true;
+            if is_combining_tail(safe_ch) {
+                trim_last_cluster(&mut out);
+            }
             break;
         }
         out.push(safe_ch);
+    }
+    if truncated {
+        while out.ends_with('\u{200D}') {
+            out.pop();
+        }
     }
     out
 }
@@ -180,7 +189,13 @@ fn sanitize_utf8_text(input: &str, max_bytes: usize) -> String {
 fn is_unsafe_unicode_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
     )
 }
 
@@ -213,6 +228,7 @@ pub fn format_reset_duration(seconds: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String {
     let color = options.color_mode;
     let ag = &usage.antigravity;
@@ -226,7 +242,7 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
     let confirm_seg = ag
         .tool_confirmation_pending
         .then(|| paint("!CONFIRM", &format!("{FG_RED}{BOLD}"), color));
-    let model_seg = format_antigravity_model(&usage.model, ag.model_effort.as_deref(), color);
+    let model_label = format_antigravity_model_label(&usage.model, ag.model_effort.as_deref());
     let vcs_seg = ag.vcs.as_ref().and_then(|vcs| format_vcs(vcs, color));
     let badge_seg = format_modes(ag, color);
 
@@ -239,32 +255,36 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
         format_tokens(usage.max_tokens)
     );
     let bar_seg = paint(&format_bar(usage.percent, bar_width), pct_color, color);
-
     let quota_seg = ag.quota.as_ref().and_then(|q| format_quota(q, color));
     let speed_seg = usage
         .speed_tok_per_sec
         .and_then(|rate| format_speed(rate, color));
-    let activity_seg = format_activity(ag, color);
+    let activity_seg = format_activity(ag);
     let cost_seg = ag.cost.as_ref().and_then(|c| format_cost(c, color));
 
     match options.layout_mode {
         LayoutMode::Single => {
-            let mut required = Vec::with_capacity(5);
-            if let Some(s) = state_seg {
-                required.push(s);
+            let mut other_required: Vec<&str> = vec![ctx_seg.as_str()];
+            if let Some(s) = state_seg.as_deref() {
+                other_required.push(s);
             }
-            if let Some(c) = confirm_seg {
-                required.push(c);
+            if let Some(c) = confirm_seg.as_deref() {
+                other_required.push(c);
             }
-            required.push(model_seg);
-            required.push(ctx_seg);
+            let model_seg = model_segment_for_width(&model_label, width, &other_required, color);
+            let required = single_required_segments(
+                state_seg.as_ref(),
+                confirm_seg.as_ref(),
+                model_seg.as_ref(),
+                &ctx_seg,
+                width,
+                color,
+            );
 
-            let mut optional = Vec::with_capacity(8);
-            if width.is_none_or(|w| w >= 68) {
-                optional.push(tokens_seg);
-            }
-            optional.push(bar_seg);
-            optional.extend(
+            let optional = single_optional_segments(
+                width,
+                tokens_seg,
+                bar_seg,
                 [
                     badge_seg,
                     quota_seg,
@@ -272,22 +292,25 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
                     vcs_seg,
                     activity_seg,
                     cost_seg,
-                ]
-                .into_iter()
-                .flatten(),
+                ],
             );
 
-            join_within_width(&required, &optional, width, color)
+            let line = join_within_width(&required, &optional, width, color);
+            match width {
+                Some(limit) => truncate_ansi_to_width(&line, limit),
+                None => line,
+            }
         }
         LayoutMode::TwoLine => {
+            let line1_other: Vec<&str> = [state_seg.as_deref(), confirm_seg.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            let model_seg = model_segment_for_width(&model_label, width, &line1_other, color);
             let mut line1_req = Vec::with_capacity(3);
-            if let Some(s) = state_seg {
-                line1_req.push(s);
-            }
-            if let Some(c) = confirm_seg {
-                line1_req.push(c);
-            }
-            line1_req.push(model_seg);
+            line1_req.extend(state_seg);
+            line1_req.extend(confirm_seg);
+            line1_req.extend(model_seg);
             let line1_opt: Vec<String> = [badge_seg, vcs_seg].into_iter().flatten().collect();
 
             let mut line2_req = Vec::with_capacity(2);
@@ -305,9 +328,103 @@ fn format_antigravity_status(usage: &ContextUsage, options: &Options) -> String 
 
             let line1 = join_within_width(&line1_req, &line1_opt, width, color);
             let line2 = join_within_width(&line2_req, &line2_opt, width, color);
+            let (line1, line2) = match width {
+                Some(limit) => (
+                    truncate_ansi_to_width(&line1, limit),
+                    truncate_ansi_to_width(&line2, limit),
+                ),
+                None => (line1, line2),
+            };
             format!("{line1}\n{line2}")
         }
     }
+}
+
+fn single_optional_segments(
+    width: Option<usize>,
+    tokens_seg: String,
+    bar_seg: String,
+    extras: [Option<String>; 6],
+) -> Vec<String> {
+    let mut optional = Vec::with_capacity(8);
+    if width.is_none_or(|w| w >= 68) {
+        optional.push(tokens_seg);
+    }
+    optional.push(bar_seg);
+    optional.extend(extras.into_iter().flatten());
+    optional
+}
+
+fn single_required_segments(
+    state_seg: Option<&String>,
+    confirm_seg: Option<&String>,
+    model_seg: Option<&String>,
+    ctx_seg: &String,
+    width: Option<usize>,
+    color: ColorMode,
+) -> Vec<String> {
+    let mut required: Vec<String> = Vec::with_capacity(4);
+    if let Some(state) = state_seg {
+        required.push(state.clone());
+    }
+    if let Some(confirm) = confirm_seg {
+        required.push(confirm.clone());
+    }
+    if let Some(model) = model_seg {
+        required.push(model.clone());
+    }
+    required.push(ctx_seg.clone());
+
+    let Some(limit) = width else {
+        return required;
+    };
+    if segments_display_width(&required) <= limit {
+        return required;
+    }
+
+    if let Some(model) = model_seg {
+        if let Some(index) = required.iter().position(|segment| segment == model) {
+            required.remove(index);
+        }
+    }
+    if segments_display_width(&required) <= limit {
+        return required;
+    }
+
+    if state_seg.is_some() && !required.is_empty() {
+        required.remove(0);
+    }
+    if segments_display_width(&required) <= limit {
+        return required;
+    }
+
+    if let Some(confirm) = confirm_seg {
+        let combined = format!("{confirm}{}{ctx_seg}", separator_for_color(color));
+        vec![truncate_ansi_to_width(&combined, limit)]
+    } else if visible_display_width(ctx_seg) > limit {
+        vec![truncate_ansi_to_width(ctx_seg, limit)]
+    } else {
+        vec![ctx_seg.clone()]
+    }
+}
+
+fn separator_for_color(color: ColorMode) -> &'static str {
+    if color == ColorMode::Always {
+        SEP_COLOR
+    } else {
+        SEP_PLAIN
+    }
+}
+
+fn segments_display_width(segments: &[String]) -> usize {
+    if segments.is_empty() {
+        return 0;
+    }
+    let content_width: usize = segments
+        .iter()
+        .map(|segment| visible_display_width(segment))
+        .sum();
+    content_width + (segments.len() - 1) * 3
 }
 
 fn adaptive_bar_width(base: usize, terminal_width: Option<usize>, layout: LayoutMode) -> usize {
@@ -350,15 +467,15 @@ fn format_agent_state(raw_state: &str, color: ColorMode) -> String {
         "error" => ("ERROR".to_string(), format!("{FG_RED}{BOLD}")),
         _ => (
             sanitize_utf8_text(raw_state, 16).to_ascii_uppercase(),
-            format!("{FG_WHITE}{BOLD}"),
+            BOLD.to_string(),
         ),
     };
     paint(&label, &ansi, color)
 }
 
-fn format_antigravity_model(model: &str, effort: Option<&str>, color: ColorMode) -> String {
+fn format_antigravity_model_label(model: &str, effort: Option<&str>) -> String {
     let safe_model = sanitize_model_text(model);
-    let label = match effort {
+    match effort {
         Some(eff) => {
             let safe_eff = sanitize_utf8_text(eff, 16);
             if safe_eff.is_empty()
@@ -372,8 +489,7 @@ fn format_antigravity_model(model: &str, effort: Option<&str>, color: ColorMode)
             }
         }
         None => safe_model,
-    };
-    paint(&label, &format!("{FG_WHITE}{BOLD}"), color)
+    }
 }
 
 fn format_vcs(vcs: &VcsInfo, color: ColorMode) -> Option<String> {
@@ -444,7 +560,7 @@ fn format_quota(quota: &QuotaEntry, color: ColorMode) -> Option<String> {
     Some(paint(&full, ansi, color))
 }
 
-fn format_activity(ag: &AntigravityInfo, color: ColorMode) -> Option<String> {
+fn format_activity(ag: &AntigravityInfo) -> Option<String> {
     let mut items = Vec::new();
     if let Some(sub) = format_subagents(ag.subagents) {
         items.push(sub);
@@ -461,7 +577,7 @@ fn format_activity(ag: &AntigravityInfo, color: ColorMode) -> Option<String> {
     if items.is_empty() {
         None
     } else {
-        Some(paint(&items.join(" · "), FG_WHITE, color))
+        Some(items.join(" · "))
     }
 }
 
@@ -489,17 +605,24 @@ fn format_cost(cost: &CostInfo, color: ColorMode) -> Option<String> {
     Some(paint(&text, FG_GRAY, color))
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
 pub fn format_speed_value(tok_per_sec: f64) -> Option<String> {
     if !tok_per_sec.is_finite() || tok_per_sec <= 0.0 || tok_per_sec > 10_000.0 {
         return None;
+    }
+    if tok_per_sec >= 99.95 {
+        return Some(format!("{} tok/s", tok_per_sec.round() as u64));
     }
     let tenths = (tok_per_sec * 10.0).round() as u64;
     if tenths == 0 {
         return None;
     }
-    if tenths >= 1_000 || tenths % 10 == 0 {
-        Some(format!("{} tok/s", (tenths + 5) / 10))
+    if tenths % 10 == 0 {
+        Some(format!("{} tok/s", tenths / 10))
     } else {
         Some(format!("{}.{} tok/s", tenths / 10, tenths % 10))
     }
@@ -567,23 +690,238 @@ fn join_within_width(
     out
 }
 
-/// Computes approximate terminal cell width, ignoring ANSI CSI escape sequences.
-fn visible_display_width(text: &str) -> usize {
-    let mut width = 0_usize;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for esc_ch in chars.by_ref() {
-                if ('@'..='~').contains(&esc_ch) {
-                    break;
-                }
+fn model_segment_for_width(
+    model_label: &str,
+    width: Option<usize>,
+    other_required: &[&str],
+    color: ColorMode,
+) -> Option<String> {
+    let other_width: usize = other_required
+        .iter()
+        .map(|segment| visible_display_width(segment))
+        .sum();
+    let fitted = fit_model_label(model_label, width, other_width, other_required.len());
+    if fitted.is_empty() {
+        None
+    } else {
+        Some(paint(&fitted, BOLD, color))
+    }
+}
+
+fn fit_model_label(
+    label: &str,
+    max_width: Option<usize>,
+    other_required_width: usize,
+    separator_count: usize,
+) -> String {
+    let Some(limit) = max_width else {
+        return label.to_string();
+    };
+    let reserved = other_required_width.saturating_add(separator_count.saturating_mul(3));
+    let budget = limit.saturating_sub(reserved);
+    truncate_label_to_width(label, budget)
+}
+
+fn truncate_label_to_width(label: &str, max_width: usize) -> String {
+    truncate_ansi_to_width(label, max_width)
+}
+
+fn truncate_ansi_to_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if visible_display_width(text) <= max_width {
+        return text.to_string();
+    }
+    let had_ansi = text.contains('\x1b');
+    let budget = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0_usize;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(stripped) = skip_ansi_csi(rest) {
+            let consumed = rest.len() - stripped.len();
+            out.push_str(&rest[..consumed]);
+            rest = stripped;
+            continue;
+        }
+        let (cluster, next) = next_cluster(rest);
+        if cluster.is_empty() {
+            break;
+        }
+        let cluster_width = cluster_display_width(cluster);
+        if used + cluster_width > budget {
+            break;
+        }
+        out.push_str(cluster);
+        used += cluster_width;
+        rest = next;
+    }
+    out.push('…');
+    if had_ansi {
+        out.push_str(RESET);
+    }
+    out
+}
+
+/// Splits the first grapheme cluster off `input`, returning `(cluster, rest)`.
+fn next_cluster(input: &str) -> (&str, &str) {
+    let mut chars = input.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return ("", "");
+    };
+    let mut end = first.len_utf8();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\u{200D}' {
+            end = index + ch.len_utf8();
+            if let Some((_, joined)) = chars.next() {
+                end += joined.len_utf8();
             }
             continue;
         }
-        width += if is_wide_char(ch) { 2 } else { 1 };
+        if is_cluster_trailing_mark(ch) {
+            end = index + ch.len_utf8();
+            continue;
+        }
+        return (&input[..end], &input[index..]);
+    }
+    (&input[..end], "")
+}
+
+fn is_cluster_trailing_mark(ch: char) -> bool {
+    is_zero_width_char(ch)
+}
+
+fn is_combining_tail(ch: char) -> bool {
+    !matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}') && is_zero_width_char(ch)
+}
+
+fn trim_last_cluster(out: &mut String) {
+    let len = out.len();
+    let mut rest = out.as_str();
+    let mut cut = None;
+    while !rest.is_empty() {
+        let start = len - rest.len();
+        let (cluster, next) = next_cluster(rest);
+        if cluster.is_empty() {
+            break;
+        }
+        if next.is_empty() {
+            cut = Some(start);
+            break;
+        }
+        rest = next;
+    }
+    if let Some(start) = cut {
+        out.truncate(start);
+    }
+}
+
+/// Skips one ANSI CSI escape sequence at the start of `text`, if present.
+fn skip_ansi_csi(text: &str) -> Option<&str> {
+    let mut chars = text.chars();
+    if chars.next()? != '\x1b' || chars.next()? != '[' {
+        return None;
+    }
+    let mut consumed = 2_usize;
+    for ch in chars {
+        consumed += ch.len_utf8();
+        if ('@'..='~').contains(&ch) {
+            return Some(&text[consumed..]);
+        }
+    }
+    Some("")
+}
+
+fn cluster_display_width(cluster: &str) -> usize {
+    let mut chars = cluster.chars();
+    let Some(base) = chars.next() else {
+        return 0;
+    };
+    let mut has_zwj = base == '\u{200D}';
+    let mut has_keycap = base == '\u{20E3}';
+    let mut has_vs16 = base == '\u{FE0F}';
+    let mut all_zero_width = is_zero_width_char(base);
+    for ch in chars {
+        match ch {
+            '\u{200D}' => has_zwj = true,
+            '\u{20E3}' => has_keycap = true,
+            '\u{FE0F}' => has_vs16 = true,
+            _ => {}
+        }
+        if !is_zero_width_char(ch) {
+            all_zero_width = false;
+        }
+    }
+    if has_zwj || has_keycap || (has_vs16 && is_symbol_or_emoji(base)) || is_wide_char(base) {
+        2
+    } else {
+        usize::from(!all_zero_width)
+    }
+}
+
+fn is_symbol_or_emoji(ch: char) -> bool {
+    if is_wide_char(ch) {
+        return true;
+    }
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x00A9 | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2190..=0x21FF
+            | 0x2300..=0x23FF
+            | 0x24C2
+            | 0x25AA..=0x25FE
+            | 0x2934..=0x2935
+            | 0x2B00..=0x2BFF
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+    )
+}
+
+/// Computes approximate terminal cell width, ignoring ANSI CSI escape sequences.
+fn visible_display_width(text: &str) -> usize {
+    let mut width = 0_usize;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(stripped) = skip_ansi_csi(rest) {
+            rest = stripped;
+            continue;
+        }
+        let (cluster, next) = next_cluster(rest);
+        if cluster.is_empty() {
+            break;
+        }
+        width += cluster_display_width(cluster);
+        rest = next;
     }
     width
+}
+
+fn is_zero_width_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1160..=0x11FF
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200D
+            | 0x20D0..=0x20FF
+            | 0x3099..=0x309A
+            | 0xD7B0..=0xD7FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
+    )
 }
 
 fn is_wide_char(ch: char) -> bool {
@@ -591,6 +929,11 @@ fn is_wide_char(ch: char) -> bool {
     matches!(
         cp,
         0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x23E9..=0x23F3
+            | 0x2600..=0x27BF
+            | 0x2B50
+            | 0x2B55
             | 0x2E80..=0x303E
             | 0x3041..=0x33FF
             | 0x3400..=0x4DBF
@@ -600,6 +943,8 @@ fn is_wide_char(ch: char) -> bool {
             | 0xFE10..=0xFE6F
             | 0xFF01..=0xFF60
             | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
     )
 }
 
@@ -712,6 +1057,9 @@ mod tests {
         assert_eq!(Some("68.4 tok/s".to_string()), format_speed_value(68.42));
         assert_eq!(Some("68 tok/s".to_string()), format_speed_value(68.0));
         assert_eq!(Some("142 tok/s".to_string()), format_speed_value(142.4));
+        assert_eq!(Some("100 tok/s".to_string()), format_speed_value(100.46));
+        assert_eq!(Some("100 tok/s".to_string()), format_speed_value(99.96));
+        assert_eq!(Some("99.9 tok/s".to_string()), format_speed_value(99.94));
         assert_eq!(None, format_speed_value(0.0));
         assert_eq!(None, format_speed_value(f64::NAN));
     }
@@ -809,5 +1157,175 @@ mod tests {
         assert!(lines[0].contains("\x1b["));
         assert!(lines[1].contains("ctx 50%"));
         assert!(lines[1].contains("quota 80% (1h)"));
+        assert!(
+            !rendered.contains("\x1b[97m"),
+            "bright white must not be emitted for light terminals"
+        );
+    }
+
+    #[test]
+    fn display_width_handles_combining_zero_width_and_emoji() {
+        assert_eq!(1, visible_display_width("e\u{0301}"));
+        assert_eq!(2, visible_display_width("✨"));
+        assert_eq!(3, visible_display_width("e\u{0301}✨"));
+        assert_eq!(0, visible_display_width("\u{200B}\u{FEFF}"));
+        assert_eq!(2, visible_display_width("\x1b[1m✨\x1b[0m"));
+        assert_eq!("ab", sanitize_utf8_text("ab\u{200D}cd", 5));
+        assert_eq!(2, visible_display_width("か\u{3099}"));
+        assert_eq!("か\u{3099}", truncate_label_to_width("か\u{3099}", 2));
+        assert_eq!(4, visible_display_width("A👩\u{200D}💻B"));
+        assert_eq!(
+            "A👩\u{200D}💻B",
+            truncate_label_to_width("A👩\u{200D}💻B", 4)
+        );
+        assert_eq!("A…", truncate_label_to_width("A👩\u{200D}💻B", 3));
+        assert_eq!(
+            "a?b?c?d",
+            sanitize_model_text("a\u{200E}b\u{200F}c\u{061C}d")
+        );
+        assert_eq!(2, visible_display_width("👍🏽"));
+    }
+
+    #[test]
+    fn antigravity_narrow_terminal_truncates_long_model_with_confirm() {
+        let usage = ContextUsage {
+            product: Product::Antigravity,
+            model: "Gemini 4 Super Long Experimental Preview Model Name".to_string(),
+            used_tokens: 100_000,
+            max_tokens: 1_000_000,
+            percent: 10.0,
+            mode: Mode::Native,
+            speed_tok_per_sec: None,
+            antigravity: AntigravityInfo {
+                agent_state: Some("working".to_string()),
+                tool_confirmation_pending: true,
+                terminal_width: Some(45),
+                ..AntigravityInfo::default()
+            },
+        };
+
+        let single = format_context_line(&usage, &Options::default());
+        assert!(single.contains("!CONFIRM"));
+        assert!(single.contains('…'));
+        assert!(single.contains("ctx 10%"));
+        assert!(
+            visible_display_width(&single) <= 45,
+            "single line overflowed: width {} > 45: {single:?}",
+            visible_display_width(&single)
+        );
+
+        let two_line_opts = Options {
+            layout_mode: LayoutMode::TwoLine,
+            color_mode: ColorMode::Always,
+            ..Options::default()
+        };
+        let two_line = format_context_line(&usage, &two_line_opts);
+        assert!(!two_line.contains("\x1b[97m"));
+        for line in two_line.lines() {
+            assert!(
+                visible_display_width(line) <= 45,
+                "two-line overflowed: width {} > 45: {line:?}",
+                visible_display_width(line)
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_ultra_narrow_omits_empty_model_separator() {
+        let usage = ContextUsage {
+            product: Product::Antigravity,
+            model: "Gemini 4 Super Long Experimental Preview Model Name".to_string(),
+            used_tokens: 100_000,
+            max_tokens: 1_000_000,
+            percent: 10.0,
+            mode: Mode::Native,
+            speed_tok_per_sec: None,
+            antigravity: AntigravityInfo {
+                agent_state: Some("working".to_string()),
+                tool_confirmation_pending: true,
+                terminal_width: Some(25),
+                ..AntigravityInfo::default()
+            },
+        };
+
+        let single = format_context_line(&usage, &Options::default());
+        assert!(!single.contains("│  │"), "empty separator in {single:?}");
+        assert!(!single.contains("│ │"), "empty separator in {single:?}");
+        assert!(
+            !single.contains("WORKING"),
+            "state should be dropped at 25 cols: {single:?}"
+        );
+        assert!(single.contains("!CONFIRM"));
+        assert!(single.contains("ctx 10%"));
+        assert!(
+            visible_display_width(&single) <= 25,
+            "single line overflowed: width {} > 25: {single:?}",
+            visible_display_width(&single)
+        );
+
+        let two_line_opts = Options {
+            layout_mode: LayoutMode::TwoLine,
+            color_mode: ColorMode::Always,
+            ..Options::default()
+        };
+        let two_line = format_context_line(&usage, &two_line_opts);
+        assert!(
+            !two_line.contains("│  │"),
+            "empty separator in {two_line:?}"
+        );
+        assert!(!two_line.contains("│ │"), "empty separator in {two_line:?}");
+        for line in two_line.lines() {
+            assert!(
+                visible_display_width(line) <= 25,
+                "two-line overflowed: width {} > 25: {line:?}",
+                visible_display_width(line)
+            );
+            if line.contains('\x1b') {
+                assert!(
+                    line.ends_with(RESET),
+                    "colored truncated line missing reset: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_extremely_narrow_width_stays_within_limit() {
+        let usage = ContextUsage {
+            product: Product::Antigravity,
+            model: "Gemini 4 Super Long Experimental Preview Model Name".to_string(),
+            used_tokens: 100_000,
+            max_tokens: 1_000_000,
+            percent: 10.0,
+            mode: Mode::Native,
+            speed_tok_per_sec: None,
+            antigravity: AntigravityInfo {
+                agent_state: Some("working".to_string()),
+                tool_confirmation_pending: true,
+                terminal_width: Some(6),
+                ..AntigravityInfo::default()
+            },
+        };
+        for layout_mode in [LayoutMode::Single, LayoutMode::TwoLine] {
+            let opts = Options {
+                layout_mode,
+                color_mode: ColorMode::Always,
+                ..Options::default()
+            };
+            let rendered = format_context_line(&usage, &opts);
+            for line in rendered.lines() {
+                assert!(
+                    visible_display_width(line) <= 6,
+                    "overflowed: width {} > 6: {line:?}",
+                    visible_display_width(line)
+                );
+                if line.contains('\x1b') {
+                    assert!(
+                        line.ends_with(RESET),
+                        "colored truncated line missing reset: {line:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -5,17 +5,39 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_ctxline")
 }
 
+fn write_stdin_tolerating_broken_pipe(stdin: &mut impl Write, input: &[u8]) {
+    if let Err(err) = stdin.write_all(input) {
+        assert_eq!(
+            std::io::ErrorKind::BrokenPipe,
+            err.kind(),
+            "unexpected stdin write error: {err}"
+        );
+    }
+}
+
+fn speed_cache_dir_name() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions.
+        format!("ctxline-speed-{}", unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        "ctxline-speed".to_string()
+    }
+}
+
 fn run_with_stdin(args: &[&str], input: &[u8]) -> (i32, String, String) {
-    let mut child = Command::new(bin())
-        .args(args)
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .env_remove("NO_COLOR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ctxline");
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn ctxline");
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).expect("write stdin");
+        write_stdin_tolerating_broken_pipe(&mut stdin, input);
     }
 
     let output = child.wait_with_output().expect("wait ctxline");
@@ -171,6 +193,73 @@ fn oversized_stdin_falls_back_cleanly() {
 }
 
 #[test]
+fn concatenated_json_objects_parse_first_value_from_single_write() {
+    let input = b"{\"model\":{\"id\":\"a\"},\"context_window\":{\"used_percentage\":10,\"context_window_size\":100000}}\n{\"second\":2}\n";
+    let (code, stdout, _) = run_with_stdin(&[], input);
+    assert_eq!(0, code);
+    let line = stdout.trim();
+    assert!(line.contains("ctx 10%"), "unexpected output: {line:?}");
+    assert!(line.contains("10K/100K"), "unexpected output: {line:?}");
+    assert!(!line.contains("no status json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_stdin_handles_nonblocking_pipe_with_delayed_data() {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid array of two descriptors.
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(0, rc);
+    // SAFETY: `pipe` initialized both descriptors and ownership moves into `OwnedFd`.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe` initialized both descriptors and ownership moves into `OwnedFd`.
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    // SAFETY: `read_fd` is a live descriptor.
+    let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    // SAFETY: `read_fd` is a live descriptor.
+    let rc = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(0, rc);
+
+    let child = Command::new(bin())
+        .stdin(Stdio::from(read_fd))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ctxline");
+
+    let payload = br#"{"model":{"id":"deepseek-v4-pro[1m]"},"context_window":{"used_percentage":38.2,"total_input_tokens":380000,"total_output_tokens":2000,"context_window_size":1000000}}"#;
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut written = 0_usize;
+        while written < payload.len() {
+            // SAFETY: the remaining payload is valid and `write_fd` is live.
+            let n = unsafe {
+                libc::write(
+                    write_fd.as_raw_fd(),
+                    payload[written..].as_ptr().cast::<libc::c_void>(),
+                    payload.len() - written,
+                )
+            };
+            assert!(n > 0);
+            written += usize::try_from(n).unwrap();
+        }
+    });
+
+    let output = child.wait_with_output().expect("wait ctxline");
+    writer.join().expect("writer thread");
+    assert_eq!(0, output.status.code().unwrap_or(-1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("382K/1.0M"),
+        "unexpected stdout: {stdout:?}"
+    );
+}
+
+#[test]
 fn antigravity_multiturn_keeps_percent_and_tokens_consistent() {
     let input = br#"{
         "product": "antigravity",
@@ -206,6 +295,7 @@ fn run_with_stdin_env(
 ) -> (i32, String, String) {
     let mut cmd = Command::new(bin());
     cmd.args(args)
+        .env_remove("NO_COLOR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -215,7 +305,7 @@ fn run_with_stdin_env(
     let mut child = cmd.spawn().expect("spawn ctxline");
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).expect("write stdin");
+        write_stdin_tolerating_broken_pipe(&mut stdin, input);
     }
 
     let output = child.wait_with_output().expect("wait ctxline");
@@ -226,18 +316,40 @@ fn run_with_stdin_env(
     )
 }
 
+#[cfg(unix)]
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().create(path)
+}
+
 struct CliTempDirGuard(std::path::PathBuf);
 
 impl CliTempDirGuard {
     fn new(label: &str) -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ctxline-cli-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("create isolated temp dir");
-        Self(path)
+        let mut attempts = 0_u32;
+        loop {
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "ctxline-cli-test-{label}-{}-{seq}-{nanos}-{attempts}",
+                std::process::id()
+            ));
+            match create_private_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempts < 100 => {
+                    attempts += 1;
+                }
+                Err(err) => panic!("create isolated temp dir: {err}"),
+            }
+        }
     }
 }
 
@@ -294,7 +406,7 @@ fn speed_flag_reports_tok_per_sec_across_invocations() {
     );
 
     // Subsequent identical idle invocations must preserve tok/s without rewriting the cache file.
-    let cache_dir = temp.0.join("ctxline-speed");
+    let cache_dir = temp.0.join(speed_cache_dir_name());
     let json_files: Vec<_> = std::fs::read_dir(&cache_dir)
         .expect("read isolated speed cache dir")
         .flatten()
